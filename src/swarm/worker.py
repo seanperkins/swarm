@@ -32,7 +32,7 @@ import redis
 
 from swarm import config as swarm_config
 from swarm import spawn as swarm_spawn
-from swarm import blocks, headroom, isolate, local, panel, rates, store, usage_live
+from swarm import blocks, build_cache, headroom, isolate, local, panel, rates, store, usage_live
 
 AUTO = "auto"
 ECHO = store.ECHO
@@ -2127,6 +2127,14 @@ def base_env(w, sid):
         CLAUDECODE="",
         CLAUDE_CODE_ENTRYPOINT="",
     )
+    cache_env, _ = build_cache.env_for_workspace(
+        getattr(w, "cfg", None),
+        getattr(w, "workspace", ""),
+        env,
+        seat_kind=(getattr(w, "seat", None) or {}).get("kind"),
+    )
+    if cache_env:
+        env.update(cache_env)
     return env
 
 
@@ -2277,9 +2285,14 @@ def codex_seat(w, prompt, sid):
     compact_tokens = 0 if swarm_config.is_local(w.seat) else int(getattr(w, "compact_tokens", 0) or 0)
     has_compact = any("model_auto_compact_token_limit=" in a for a in head)
     compact = ["-c", f"model_auto_compact_token_limit={compact_tokens}"] if compact_tokens > 0 and not has_compact else []
+    _, writable_dirs = build_cache.env_for_workspace(
+        getattr(w, "cfg", None), getattr(w, "workspace", ""), os.environ, seat_kind="codex", touch=False,
+    )
     if sid:
-        return [*head, "exec", "resume", "--json", "--skip-git-repo-check", *model, *effort, *compact, sid, "-"], prompt, env
-    argv = [*head, "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *model, *effort, *compact, "-"]
+        writable_cfg = ["-c", f"sandbox_workspace_write.writable_roots={json.dumps(writable_dirs)}"] if writable_dirs else []
+        return [*head, "exec", "resume", "--json", "--skip-git-repo-check", *writable_cfg, *model, *effort, *compact, sid, "-"], prompt, env
+    add_dirs = [arg for d in writable_dirs for arg in ("--add-dir", d)]
+    argv = [*head, "exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", *add_dirs, *model, *effort, *compact, "-"]
     return argv, w.system_prompt() + "\n\n" + prompt, env
 
 

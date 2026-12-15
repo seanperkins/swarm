@@ -11,7 +11,7 @@ import shlex
 
 import yaml
 
-from swarm import blocks, isolate, lenses, rates, ratings, store
+from swarm import blocks, build_cache, isolate, lenses, rates, ratings, store
 
 MAX_PROBE_TIMEOUT = 30.0
 
@@ -379,6 +379,7 @@ def load(path=None):
         "roles": roles,
         "lenses": lenses_cfg,
         "local": parse_local(raw.get("local")),
+        "build_cache": build_cache.parse_config(raw.get("build_cache")),
         "headroom": parse_headroom({} if "headroom" in raw and raw["headroom"] is None else raw.get("headroom")),
         "rates": rates.parse(raw.get("rates") or {}),
         "ratings_key_command": key_command(raw.get("ratings_key_command")),

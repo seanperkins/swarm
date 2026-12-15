@@ -27,7 +27,7 @@ Durable Redis Streams rooms, quota-aware multi-harness worker orchestration (`cl
 | Seat/model bands, vendor diversity, local-only modes | `src/swarm/config.py::choose`, `vendor_dock`, `src/swarm/local.py::pick_only` | `routing.md` |
 | Verifier lenses, panel orchestration & mutator | `src/swarm/lenses.py::resolve_lens`, `src/swarm/panel.py::check_diff`, `src/swarm/panel_cmd.py::cmd_panel`, `src/swarm/mutate.py::run_mutations` | `routing.md` |
 | TUI room picker, board panes, prompts, honeycomb hive | `src/swarm/board.py::SwarmApp`, `PickerScreen`, `BoardScreen`, `src/swarm/hive.py` | `board.md` |
-| Self-update, init/skills linking, Codex allow rule | `src/swarm/selfupdate.py::run`, `src/swarm/setup.py::run_init`, `src/swarm/codex_rule.py` | `cli.md` |
+| Self-update, init/skills linking, GC, Codex allow rule | `src/swarm/selfupdate.py::run`, `src/swarm/setup.py::run_init`, `src/swarm/gc.py::run_gc`, `src/swarm/build_cache.py::env_for_workspace`, `src/swarm/codex_rule.py` | `cli.md` |
 
 ## Codemaps Index
 

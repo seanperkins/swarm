@@ -1579,6 +1579,14 @@ def build_parser():
     options = command("ratings", "fetch benchmark ratings into your private ratings file (no Redis needed)")
     options.add_argument("action", choices=("fetch",))
     command("doctor", "check Redis connectivity, config file and seat binaries")
+    options = command("gc", "reclaim orphaned panel worktrees, stale shared build caches, and old room state")
+    options.add_argument("--dry-run", action="store_true", help="preview what would be removed without deleting anything")
+    options.add_argument("--max-age", type=float, default=None, help="age threshold in days for caches and logs (default: build_cache.max_age_days or 14)")
+    options.add_argument("--all-caches", action="store_true", help="remove all unused shared build caches regardless of age")
+    options.add_argument("--panels", action="store_true", help="clean unreferenced panel-wt-* worktrees")
+    options.add_argument("--caches", action="store_true", help="clean stale shared build caches")
+    options.add_argument("--logs", action="store_true", help="clean archived/inactive room state directories older than --max-age")
+    options.add_argument("--force", action="store_true", help="allow offline panel/log cleanup when Redis is unreachable")
     options = command("init", "write a starter config for the harnesses found on PATH")
     options.add_argument("--force", action="store_true", help="overwrite an existing config")
     options.add_argument(
@@ -1654,7 +1662,7 @@ split_tee_command = split_tail_command
 
 def _uses_room(args):
     if args.cmd in (
-        "doctor", "init", "selfupdate", "self-update", "rates", "ratings",
+        "doctor", "gc", "init", "selfupdate", "self-update", "rates", "ratings",
         "rooms", "board", "view", "unarchive", "room", "panel-check", "lenses", "mutate",
     ):
         return False
@@ -1724,6 +1732,9 @@ def main(argv=None):
         return cmd_rates(args)
     if args.cmd == "doctor":
         return cmd_doctor(args)
+    if args.cmd == "gc":
+        from swarm import gc
+        return gc.run_gc(args)
     if args.cmd == "unblock":
         return cmd_unblock(args)
     if args.cmd in ("logs", "log"):

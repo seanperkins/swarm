@@ -274,7 +274,7 @@ swarm panel spawn --room "$R" --workspace <repo> --base main
 
 ### Setup
 
-Run `swarm doctor` before starting a new installation, and `swarm selfupdate` (`--check` first to preview) when updating
+Run `swarm doctor` before starting a new installation, `swarm gc --dry-run` / `swarm gc` to reclaim orphaned `panel-wt-*` checkouts and stale shared build caches (enable `build_cache.enabled: true` in `~/.config/swarm/config.yaml` to share `CARGO_TARGET_DIR` across worktrees and verifiers), and `swarm selfupdate` (`--check` first to preview) when updating
 a local git checkout or git install (running workers reload automatically after a rebuild). If a Codex seat needs the
 optional `swarm init --codex-rule`, ask the user before running it. The rule lets `send`, `poll`, `state`, `tail`,
 `roster`, `wait`, `search`, and `notes` run outside the Codex sandbox without review in every session using that
