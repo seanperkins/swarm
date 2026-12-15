@@ -249,10 +249,10 @@ git -C <repo> worktree remove <wt> || (trash <wt> && git -C <repo> worktree prun
 swarm done --room "$R" --from coordinator "Auth refactor landed and verified."
 ```
 
-Every remaining worker retires (`state=retired`) and exits cleanly. `swarm board` marks the room `✓ finished`. If your
-current working directory is not the tracks' repository, `swarm done`'s built-in `panel clean` skips tracks in other
-repos and leaves detached `panel-wt-*` worktrees behind — run `swarm panel clean --room "$R" --repo <repo>` for each
-target repo. Audit `git -C <repo> worktree list`, remove any remaining clean merged/retired worktrees (`git worktree
+Every remaining worker retires (`state=retired`) and exits cleanly. `swarm board` marks the room `✓ finished`.
+`swarm panel reverify` automatically prunes superseded `panel-wt-*` checkouts once no live verifier uses them, and
+`swarm done` cleans panel worktrees across every declared track repository (run `swarm panel clean --room "$R" --all-repos`
+manually if a swarm ends from inside a sandbox). Audit `git -C <repo> worktree list`, remove any remaining clean merged/retired worktrees (`git worktree
 remove` or `trash` + `git worktree prune`), prune temporary briefs, and report the complete, verified summary to the
 user.
 

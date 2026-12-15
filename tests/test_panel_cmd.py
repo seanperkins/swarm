@@ -416,7 +416,9 @@ class PanelSpawnTests(PanelCase):
         recovered = self.state_of("api")
         self.assertEqual(recovered["repo_root"], self.repo)
         self.assertEqual(recovered["head_sha"], head_b)
-        self.assertEqual(recovered["sha_wts"], {head_a: wt_a, head_b: self.wt(head_b, "api")})
+        self.assertEqual(out["pruned"], [wt_a], "prior_wts was preserved so recovery could prune the superseded checkout")
+        self.assertFalse(os.path.lexists(wt_a))
+        self.assertEqual(recovered["sha_wts"], {head_b: self.wt(head_b, "api")})
 
         code, _, _, err = run_panel("clean", "--room", self.room, "--repo", self.repo, "--track", "api", "--force")
         self.assertEqual(code, 0, err)
@@ -745,8 +747,9 @@ class PanelRetargetTests(PanelCase):
 
         state = self.state_of()
         self.assertEqual((state["head_sha"], state["base_sha"]), (head_b, self.base))
-        self.assertEqual(state["sha_wts"], {head_a: self.wt(head_a), head_b: self.wt(head_b)})
-        self.assertEqual(git(self.wt(head_a), "rev-parse", "HEAD"), head_a, "the earlier commit's checkout is untouched")
+        self.assertEqual(out["pruned"], [self.wt(head_a)])
+        self.assertEqual(state["sha_wts"], {head_b: self.wt(head_b)})
+        self.assertFalse(os.path.lexists(self.wt(head_a)), "superseded checkout is pruned once every verifier moves")
         self.assertEqual(git(self.wt(head_b), "rev-parse", "HEAD"), head_b)
 
     def test_unqualified_verdicts_hold_at_the_declared_head_until_every_verifier_passes_it(self):
@@ -814,6 +817,8 @@ class PanelRetargetTests(PanelCase):
         self.assertEqual(self.restarted, ["v-executor"])
         self.assertEqual(self.workspace_of("v-executor"), self.wt(head_b))
         self.assertEqual(self.workspace_of("v-deslop"), self.wt(head_a), "a seat that passed B is left where it is")
+        self.assertEqual(out["pruned"], [], "a worktree still held by a live verifier is not pruned")
+        self.assertTrue(os.path.isdir(self.wt(head_a)))
         self.assertEqual(self.spawned[-1].workspace, self.wt(head_b))
         self.assertEqual(self.state_of()["expected_lenses"], ["executor", "deslop", "chaos"])
         self.assertEqual(self.state_of()["head_sha"], head_b)
@@ -870,6 +875,8 @@ class PanelRetargetTests(PanelCase):
         self.assertEqual(out["failed"], [{"agent": "v-deslop", "exit": 1, "error": "worker did not exit"}])
         self.assertEqual(out["retargeted"], ["v-executor"])
         self.assertEqual(self.workspace_of("v-deslop"), self.wt(head_a), "its member still names the checkout it runs in")
+        self.assertEqual(out["pruned"], [], "old checkout stays while a failed verifier still points at it")
+        self.assertTrue(os.path.isdir(self.wt(head_a)))
         self.assertEqual(self.reviews("v-deslop", head_b), [])
         self.assertEqual(self.verdicts()["exit_code"], store.VERDICT_EXIT_PENDING)
 
@@ -877,6 +884,9 @@ class PanelRetargetTests(PanelCase):
         self.idle()
         code, out, _, _ = self.reverify(head_b)
         self.assertEqual((code, out["retargeted"], out["current"]), (0, ["v-deslop"], ["v-executor"]))
+        self.assertEqual(out["pruned"], [self.wt(head_a)], "once the last verifier moves off A, its checkout is pruned")
+        self.assertFalse(os.path.lexists(self.wt(head_a)))
+        self.assertEqual(self.state_of()["sha_wts"], {head_b: self.wt(head_b)})
 
     def test_reverify_needs_a_declared_panel_a_real_commit_and_a_track_when_there_are_several(self):
         head_a = chaos_change(self.repo, "a")
@@ -951,6 +961,7 @@ class PanelRetargetTests(PanelCase):
         self.assertEqual(code, 0, err)
         self.idle()
         state_at_b = self.state_of()
+        git(self.repo, "worktree", "add", "-q", "--detach", self.wt(head_a), head_a)
         with mock.patch.object(panel, "check_diff", side_effect=RuntimeError("diff failed again")):
             with self.assertRaisesRegex(RuntimeError, "diff failed again"):
                 self.reverify(head_a)
@@ -966,8 +977,10 @@ class PanelRetargetTests(PanelCase):
         head_b = chaos_change(self.repo, "b")
         code, out, _, err = run_panel("reverify", "--room", old_room, "--sha", head_b)
         self.assertEqual((code, out["room"], out["retargeted"]), (0, new_room, ["v-executor"]), err)
-        self.assertEqual(self.state_of()["sha_wts"][head], os.path.join(self.state, old_room, f"panel-wt-main-{head[:12]}"))
-        self.assertEqual(self.state_of()["sha_wts"][head_b], self.wt(head_b))
+        old_wt = os.path.join(self.state, old_room, f"panel-wt-main-{head[:12]}")
+        self.assertEqual(out["pruned"], [old_wt])
+        self.assertFalse(os.path.lexists(old_wt))
+        self.assertEqual(self.state_of()["sha_wts"], {head_b: self.wt(head_b)})
 
 
 class PanelCleanTests(PanelCase):
@@ -1088,6 +1101,30 @@ class PanelCleanTests(PanelCase):
         code, _, _, err = run_panel("clean", "--room", self.room, "--repo", os.path.join(self.tmp, "not-a-repo"))
         self.assertEqual(code, 1)
         self.assertIn("nothing was removed", err)
+
+    def test_clean_all_repos_removes_worktrees_across_multiple_repositories(self):
+        head_a = self.start_panel()
+        other = os.path.join(self.tmp, "other-repo")
+        init_repo(other)
+        head_b = chaos_change(other, "other")
+        code, _, _, err = run_panel(
+            "spawn", "--room", self.room, "--repo", other, "--workspace", other, "--track", "other", "--lenses", "executor",
+        )
+        self.assertEqual(code, 0, err)
+        wt_a = self.wt(head_a)
+        wt_b = self.wt(head_b, "other")
+        self.assertTrue(os.path.isdir(wt_a) and os.path.isdir(wt_b))
+
+        code, _, _, err = run_panel("clean", "--room", self.room, "--repo", self.repo, "--all-repos", "--force")
+        self.assertEqual(code, 2)
+        self.assertIn("cannot be combined", err)
+
+        code, _, _, err = run_panel("clean", "--room", self.room, "--all-repos", "--force")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.lexists(wt_a))
+        self.assertFalse(os.path.lexists(wt_b))
+        self.assertEqual(self.state_of()["sha_wts"], {})
+        self.assertEqual(self.state_of("other")["sha_wts"], {})
 
     def test_a_dirty_panel_worktree_is_removed_with_a_warning_and_corrupt_state_is_reported(self):
         head = self.start_panel()
@@ -1673,8 +1710,9 @@ class PanelRetargetE2E(SwarmE2E):
         self.assertIn("still there?", calls[3]["prompt"])
         verdicts = [(f["sha"], f["status"]) for f in self.posts() if f.get("kind") == "verdict"]
         self.assertEqual(verdicts, [(sha_a, "PASS"), (sha_b, "PASS"), (sha_c, "PASS")], "exactly one signature per commit")
-        for sha in (sha_a, sha_b, sha_c):
-            self.assertEqual(git(self.wt(sha), "rev-parse", "HEAD"), sha, "every commit kept its own checkout")
+        self.assertFalse(os.path.lexists(self.wt(sha_a)), "superseded checkout A is pruned")
+        self.assertFalse(os.path.lexists(self.wt(sha_b)), "superseded checkout B is pruned")
+        self.assertEqual(git(self.wt(sha_c), "rev-parse", "HEAD"), sha_c, "current commit keeps its checkout")
         self.assertEqual(self.quorum()["exit_code"], store.VERDICT_EXIT_PASS)
 
 

@@ -498,6 +498,47 @@ def _retarget_one(ctx, member, new_wt, new_sha, brief, report):
     report["failed"].append({"agent": agent, "exit": code, "error": err})
 
 
+def _prune_superseded_worktrees(ctx, state, *, new_sha, new_wt):
+    """Remove recorded worktrees for older commits on this track once no live verifier uses them."""
+    recorded = _sha_wts(state)
+    if len(recorded) <= 1 and new_sha in recorded:
+        return []
+    roster = store.list_roster(ctx.r, ctx.room)
+    in_use = {os.path.realpath(new_wt)} | {
+        os.path.realpath(m["workspace"])
+        for m in roster
+        if m.get("state") != "retired" and m.get("workspace")
+    }
+    repo = _load_repo(ctx.repo.root)
+    state_root = os.path.realpath(store.state_root())
+    kept, pruned = {}, []
+    for sha, path in recorded.items():
+        if sha == new_sha:
+            kept[sha] = path
+            continue
+        if not isinstance(path, str) or not path:
+            kept[sha] = path
+            continue
+        if not os.path.lexists(path):
+            continue
+        if os.path.realpath(path) in in_use:
+            kept[sha] = path
+            continue
+        if _recorded_path_problem(path, state_root, repo) is not None:
+            kept[sha] = path
+            continue
+        removed, err = _remove_worktree(repo.root, path)
+        if removed:
+            pruned.append(path)
+        else:
+            sys.stderr.write(f"swarm panel: warning: cannot prune superseded worktree {path}: {err}\n")
+            kept[sha] = path
+    if kept != recorded:
+        state["sha_wts"] = kept
+        _write_state(ctx.r, ctx.room, ctx.track, state)
+    return pruned
+
+
 def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=None, mutants=(), note="", dry_run=False):
     """Point the track's panel at `new_sha`; the one path `panel spawn` and `panel reverify` share.
 
@@ -554,6 +595,7 @@ def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=Non
     _write_state(ctx.r, ctx.room, ctx.track, state)
     for member, brief in briefs:
         _retarget_one(ctx, member, new_wt, new_sha, brief, report)
+    report["pruned"] = _prune_superseded_worktrees(ctx, state, new_sha=new_sha, new_wt=new_wt)
     return new_wt, report
 
 
@@ -735,7 +777,7 @@ def _cmd_reverify(args, r):
 
 def _finish(args, action, result):
     lines = [f"panel {action}: track {result['track'] or '-'} at {result['head_sha'][:12]} in room={result['room']}"]
-    for label in ("spawned", "would_spawn", "retargeted", "would_retarget", "passed", "current", "not_present"):
+    for label in ("spawned", "would_spawn", "retargeted", "would_retarget", "passed", "current", "not_present", "pruned"):
         if result.get(label):
             lines.append(f"{label}: {', '.join(result[label])}")
     for failure in result["failed"]:
@@ -787,14 +829,16 @@ def _clean_track(r, room, track, state, repo, state_root):
     return ok
 
 
-def cleanup_room_panel_worktrees(r, room, *, repo_dir=None, force=False, allow_present=False, track=None):
+def cleanup_room_panel_worktrees(r, room, *, repo_dir=None, force=False, allow_present=False, track=None, all_repos=False):
     """Remove the panel worktrees a room recorded; returns 0, or 1 when anything was refused or left behind.
 
     Only `sha_wts` is emptied. Each panel's expected lenses and base and head commits stay in the room's meta,
     so the quorum is as pending or as passed after the cleanup as before it. Unless `force` or `allow_present`
     (for `swarm done`, which has just stopped the workers), nothing is removed while a verifier of a selected
-    track is present. A recorded path is removed only when it is a panel worktree under the swarm state
-    directory that the repository at `repo_dir` (default: the current directory) lists as its own.
+    track is present. By default, a recorded path is removed only when it is a panel worktree under the swarm
+    state directory that the repository at `repo_dir` (default: the current directory) lists as its own; with
+    `all_repos=True` (used by `swarm done` and `swarm panel clean --all-repos`), each track is validated against
+    its own declared `repo_root` with the same state-directory and `panel-wt-` checks.
     """
     states = store.parse_panel_states(r, room)
     if track is not None:
@@ -818,20 +862,47 @@ def cleanup_room_panel_worktrees(r, room, *, repo_dir=None, force=False, allow_p
                 "Nothing was removed.\n"
             )
             return 1
-    try:
-        repo = _load_repo(repo_dir or os.getcwd())
-    except PanelError as exc:
-        sys.stderr.write(f"swarm panel clean: {exc}; nothing was removed\n")
-        return 1
     state_root = os.path.realpath(store.state_root())
-    results = [_clean_track(r, room, name, state, repo, state_root) for name, state in sorted(pending.items())]
+    if not all_repos:
+        try:
+            repo = _load_repo(repo_dir or os.getcwd())
+        except PanelError as exc:
+            sys.stderr.write(f"swarm panel clean: {exc}; nothing was removed\n")
+            return 1
+        results = [_clean_track(r, room, name, state, repo, state_root) for name, state in sorted(pending.items())]
+        return 0 if all(results) and not corrupt else 1
+
+    loaded_repos = {}
+    results = []
+    for name, state in sorted(pending.items()):
+        declared = state.get("repo_root")
+        if not isinstance(declared, str) or not declared.strip():
+            sys.stderr.write(f"swarm panel clean: track {name or '-'} has no repo_root; skipped\n")
+            results.append(False)
+            continue
+        key = os.path.realpath(declared)
+        if key not in loaded_repos:
+            try:
+                loaded_repos[key] = _load_repo(declared)
+            except PanelError as exc:
+                sys.stderr.write(f"swarm panel clean: track {name or '-'} ({declared}): {exc}; skipped\n")
+                loaded_repos[key] = None
+        repo = loaded_repos[key]
+        if repo is None:
+            results.append(False)
+            continue
+        results.append(_clean_track(r, room, name, state, repo, state_root))
     return 0 if all(results) and not corrupt else 1
 
 
 def _cmd_clean(args, r):
+    repo_dir = getattr(args, "repo", None)
+    all_repos = bool(getattr(args, "all_repos", False))
+    if all_repos and repo_dir:
+        raise PanelError(2, "--all-repos cannot be combined with --repo")
     return cleanup_room_panel_worktrees(
-        r, _room(args, r), repo_dir=getattr(args, "repo", None), force=bool(getattr(args, "force", False)),
-        track=getattr(args, "track", None),
+        r, _room(args, r), repo_dir=repo_dir, force=bool(getattr(args, "force", False)),
+        track=getattr(args, "track", None), all_repos=all_repos,
     )
 
 
@@ -903,4 +974,5 @@ def add_arguments(options):
 
     sub = action("clean", "remove a room's panel worktrees, keeping what the panels expect")
     sub.add_argument("--force", action="store_true", help="remove them even while verifiers are present")
+    sub.add_argument("--all-repos", action="store_true", help="clean panel worktrees across every declared track repository")
     return actions

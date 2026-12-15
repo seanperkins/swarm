@@ -189,7 +189,7 @@ def cmd_done(r, args):
     session_model.sync_caller_session(r, args.room, args.frm)
     if not os.environ.get("SWARM_AGENT"):
         from swarm import panel_cmd
-        panel_cmd.cleanup_room_panel_worktrees(r, args.room, allow_present=True)
+        panel_cmd.cleanup_room_panel_worktrees(r, args.room, allow_present=True, all_repos=True)
     print(
         json.dumps({"id": receipt, "room": args.room, "kind": "done"})
         if args.json else f"sent {receipt} to room={args.room} to=all (done)"
