@@ -5,6 +5,7 @@ import argparse
 import io
 import json
 import os
+import stat
 import tempfile
 import threading
 import time
@@ -19,7 +20,7 @@ from thebees import cli, queens, queens_mcp, setup, store
 
 
 class _MiniHub:
-    """In-process stdlib HTTP/SSE implementation of the Queens v1 wire protocol for E2E tests."""
+    """In-process stdlib HTTP/SSE implementation of the Queens v1 wire protocol with fault hooks."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -28,6 +29,9 @@ class _MiniHub:
         self.rooms: dict[str, list[dict]] = {}
         self.next_ids: dict[str, int] = {}
         self.closed = False
+        self.room_errors: dict[str, int] = {}
+        self.stream_once_errors: dict[str, list[int]] = {}
+        self.msg_delay_s: float = 0.0
         hub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -115,6 +119,11 @@ class _MiniHub:
                     room = urllib.parse.unquote(
                         parsed.path.removeprefix("/v1/rooms/").removesuffix("/messages")
                     )
+                    if hub.msg_delay_s > 0:
+                        time.sleep(hub.msg_delay_s)
+                    if room in hub.room_errors:
+                        self._send_json(hub.room_errors[room], {"detail": "injected error"})
+                        return
                     after = int(qs.get("after", ["0"])[0])
                     limit = int(qs.get("limit", ["50"])[0])
                     to = qs.get("to", [""])[0]
@@ -126,6 +135,12 @@ class _MiniHub:
                     room = urllib.parse.unquote(
                         parsed.path.removeprefix("/v1/rooms/").removesuffix("/stream")
                     )
+                    with hub.lock:
+                        errs = hub.stream_once_errors.get(room)
+                        if errs:
+                            code = errs.pop(0)
+                            self._send_json(code, {"detail": "transient rate limit"})
+                            return
                     after = int(qs.get("after", ["0"])[0])
                     to = qs.get("to", [""])[0]
                     self.send_response(200)
@@ -141,7 +156,7 @@ class _MiniHub:
                             with hub.cond:
                                 batch = hub.query_locked(room, after=cursor, to=to, limit=50)
                                 if not batch:
-                                    hub.cond.wait(timeout=0.15)
+                                    hub.cond.wait(timeout=0.1)
                                     batch = hub.query_locked(room, after=cursor, to=to, limit=50)
                             for m in batch:
                                 cursor = m["id"]
@@ -175,6 +190,12 @@ class _MiniHub:
     def query(self, room: str, *, after: int, to: str, limit: int) -> list[dict]:
         with self.lock:
             return self.query_locked(room, after=after, to=to, limit=limit)
+
+    def reset_in_memory(self) -> None:
+        with self.cond:
+            self.rooms.clear()
+            self.next_ids.clear()
+            self.cond.notify_all()
 
     def add_message(
         self,
@@ -229,7 +250,15 @@ class QueensWakeupTests(unittest.TestCase):
         self._orig_cwd = os.getcwd()
         self._saved_env = {
             k: os.environ.get(k)
-            for k in ("THEBEES_AGENT", "SWARM_AGENT", "QUEENS_URL", "QUEENS_STATE", "QUEENS_ID", "THEBEES_CONFIG", "THEBEES_HOME")
+            for k in (
+                "THEBEES_AGENT",
+                "SWARM_AGENT",
+                "QUEENS_URL",
+                "QUEENS_STATE",
+                "QUEENS_ID",
+                "THEBEES_CONFIG",
+                "THEBEES_HOME",
+            )
         }
         for k in self._saved_env:
             os.environ.pop(k, None)
@@ -256,7 +285,7 @@ class QueensWakeupTests(unittest.TestCase):
             rc = cli.main(argv)
         return rc, out.getvalue(), err.getvalue()
 
-    def test_join_seeds_cursors_and_tail_unread_drains_peers_only(self) -> None:
+    def test_join_cursors_replace_hub_restart_and_hub_switch(self) -> None:
         self.hub.add_message("repo:org/app", sender="bob:app", body="old history before join")
 
         rc, out, err = self._run_cli(["queens", "join", "--repo", "org/app", "--room", "shared:ops", "--id", "alice:app"])
@@ -275,30 +304,51 @@ class QueensWakeupTests(unittest.TestCase):
         st = queens.load_store(self.state_path)
         self.assertEqual(st["queens"]["alice:app"]["cursors"]["repo:org/app"], 2)
 
-        self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="staging ready")
+        # Monotonicity guard: smaller cursor cannot overwrite a higher one.
+        queens._advance_cursors([self.state_path], "alice:app", {"repo:org/app": 1})
+        self.assertEqual(queens.load_store(self.state_path)["queens"]["alice:app"]["cursors"]["repo:org/app"], 2)
+
+        # Unread post before --replace MUST NOT be skipped by --replace on the same hub.
+        self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="survives replace")
         self.hub.add_message("shared:ops", sender="carol:ops", body="db migration done")
+        rc, _, err = self._run_cli(["queens", "join", "--repo", "org/app", "--room", "shared:ops", "--id", "alice:app", "--replace"])
+        self.assertEqual(rc, 0, err)
         rc, out, err = self._run_cli(["queens", "tail", "--unread"])
         self.assertEqual(rc, 0, err)
-        self.assertIn("staging ready", out)
+        self.assertIn("survives replace", out)
         self.assertIn("db migration done", out)
         self.assertIn("<peer-queen ", out)
 
-        rc, out, _ = self._run_cli(["queens", "tail", "--unread"])
-        self.assertEqual(rc, store.RC_NONE)
-        self.assertEqual(out, "")
-
-        rc, _, err = self._run_cli(["queens", "join", "--repo", "org/app", "--room", "shared:ops", "--id", "alice:app", "--replace"])
+        # C3: in-memory hub restart resets IDs to 1 while saved cursor is 3; new #1/#2 must still deliver.
+        self.hub.reset_in_memory()
+        self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="post after restart 1")
+        self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="post after restart 2")
+        rc, out, err = self._run_cli(["queens", "tail", "--unread"])
         self.assertEqual(rc, 0, err)
-        rc, out, _ = self._run_cli(["queens", "tail", "--unread"])
-        self.assertEqual(rc, store.RC_NONE)
+        self.assertIn("post after restart 1", out)
+        self.assertIn("post after restart 2", out)
+        self.assertEqual(queens.load_store(self.state_path)["queens"]["alice:app"]["cursors"]["repo:org/app"], 2)
 
-    def test_tail_hooks_all_modes_and_fail_open_guards(self) -> None:
-        rc, _, err = self._run_cli(["queens", "join", "--repo", "org/app", "--id", "alice:app"])
+        # C3: switching hubs resets stale cursor instead of inheriting old hub's high watermark.
+        hub2 = _MiniHub()
+        try:
+            queens._advance_cursors([self.state_path], "alice:app", {"repo:org/app": 30})
+            rc, _, err = self._run_cli(["queens", "join", "--hub", hub2.url, "--repo", "org/app", "--id", "alice:app", "--replace"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(queens.load_store(self.state_path)["queens"]["alice:app"]["cursors"]["repo:org/app"], 0)
+            hub2.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="new hub message")
+            rc, out, err = self._run_cli(["queens", "tail", "--hub", hub2.url, "--unread"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("new hub message", out)
+        finally:
+            hub2.close()
+
+    def test_tail_hooks_guards_large_prompt_partial_failure_and_parallel_dedup(self) -> None:
+        rc, _, err = self._run_cli(["queens", "join", "--repo", "org/app", "--room", "shared:ops", "--id", "alice:app"])
         self.assertEqual(rc, 0, err)
 
         rc, out, err = self._run_cli(["queens", "tail", "--hook", "agy"])
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(out, "")
+        self.assertEqual((rc, out, err), (0, "", ""))
 
         self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="ping for agy")
         rc, out, err = self._run_cli(["queens", "tail", "--hook", "agy"])
@@ -310,72 +360,125 @@ class QueensWakeupTests(unittest.TestCase):
         self.assertIn("ping for agy", step["systemMessage"])
 
         self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="hold before stop")
-        rc, out, _ = self._run_cli(
-            ["queens", "tail", "--hook", "agy-stop"],
-            stdin_text=json.dumps({"continuationActive": True, "terminationReason": "NO_TOOL_CALL"}),
-        )
-        self.assertEqual(rc, 0)
-        self.assertEqual(out, "")
-        rc, out, _ = self._run_cli(
-            ["queens", "tail", "--hook", "agy-stop"],
-            stdin_text=json.dumps({"continuationActive": False, "terminationReason": "USER_CANCELED"}),
-        )
-        self.assertEqual(rc, 0)
-        self.assertEqual(out, "")
+        for body_in in (
+            {"continuationActive": True, "terminationReason": "NO_TOOL_CALL"},
+            {"continuationActive": False, "terminationReason": "USER_CANCELED"},
+        ):
+            rc, out, _ = self._run_cli(["queens", "tail", "--hook", "agy-stop"], stdin_text=json.dumps(body_in))
+            self.assertEqual((rc, out), (0, ""))
         rc, out, _ = self._run_cli(
             ["queens", "tail", "--hook", "agy-stop"],
             stdin_text=json.dumps({"continuationActive": False, "terminationReason": "NO_TOOL_CALL"}),
         )
         self.assertEqual(rc, 0)
-        payload = json.loads(out)
-        self.assertEqual(payload["decision"], "continue")
-        self.assertIn("hold before stop", payload["reason"])
+        self.assertEqual(json.loads(out)["decision"], "continue")
 
-        self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="claude context ping")
+        self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="main thread only")
+        rc, out, _ = self._run_cli(
+            ["queens", "tail", "--hook", "claude-context", "--event", "PostToolUse"],
+            stdin_text=json.dumps({"hook_event_name": "PostToolUse", "agent_id": "sub-123"}),
+        )
+        self.assertEqual((rc, out), (0, ""))
+
+        big_prompt = "x" * 80_000
         rc, out, _ = self._run_cli(
             ["queens", "tail", "--hook", "claude-context"],
-            stdin_text=json.dumps({"hook_event_name": "UserPromptSubmit"}),
+            stdin_text=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": big_prompt}),
         )
         self.assertEqual(rc, 0)
-        payload = json.loads(out)["hookSpecificOutput"]
-        self.assertEqual(payload["hookEventName"], "UserPromptSubmit")
-        self.assertIn("claude context ping", payload["additionalContext"])
+        parsed = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(parsed["hookEventName"], "UserPromptSubmit")
+        self.assertIn("main thread only", parsed["additionalContext"])
 
         self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="claude stop wake")
-        rc, out, _ = self._run_cli(
-            ["queens", "tail", "--hook", "claude-stop"],
-            stdin_text=json.dumps({"stop_hook_active": True}),
-        )
+        rc, out, _ = self._run_cli(["queens", "tail", "--hook", "claude-stop"], stdin_text=json.dumps({"stop_hook_active": True}))
+        self.assertEqual((rc, out), (0, ""))
+        rc, out, _ = self._run_cli(["queens", "tail", "--hook", "claude-stop"], stdin_text=json.dumps({"stop_hook_active": False}))
         self.assertEqual(rc, 0)
-        self.assertEqual(out, "")
-        rc, out, _ = self._run_cli(
-            ["queens", "tail", "--hook", "claude-stop"],
-            stdin_text=json.dumps({"stop_hook_active": False}),
-        )
+        self.assertEqual(json.loads(out)["decision"], "block")
+
+        self.hub.room_errors["repo:org/app"] = 403
+        self.hub.add_message("shared:ops", sender="carol:ops", to=["alice:app"], body="ops still alive")
+        rc, out, _ = self._run_cli(["queens", "tail", "--hook", "agy"])
         self.assertEqual(rc, 0)
-        payload = json.loads(out)
-        self.assertEqual(payload["decision"], "block")
-        self.assertIn("claude stop wake", payload["reason"])
+        self.assertIn("ops still alive", out)
+        self.hub.room_errors.clear()
 
         self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="guarded msg")
-        with mock.patch.dict(os.environ, {"THEBEES_AGENT": "w1"}):
-            rc, out, err = self._run_cli(["queens", "tail", "--hook", "agy"])
-            self.assertEqual((rc, out, err), (0, "", ""))
+        for env_key in ("THEBEES_AGENT", "SWARM_AGENT"):
+            with mock.patch.dict(os.environ, {env_key: "w1"}):
+                rc, out, err = self._run_cli(["queens", "tail", "--hook", "agy"])
+                self.assertEqual((rc, out, err), (0, "", ""))
+                rc, _, _ = self._run_cli(["queens", "tail", "--unread"])
+                self.assertEqual(rc, 2)
+                rc, _, _ = self._run_cli(["queens", "watch", "--unread", "--once"])
+                self.assertEqual(rc, 2)
 
         os.chdir(self.work_b)
-        rc, out, err = self._run_cli(["queens", "tail", "--hook", "agy"])
-        self.assertEqual((rc, out, err), (0, "", ""))
+        self.assertEqual(self._run_cli(["queens", "tail", "--hook", "agy"]), (0, "", ""))
         os.chdir(self.work_a)
 
         with mock.patch.dict(os.environ, {"QUEENS_URL": "http://127.0.0.1:1"}):
-            rc, out, err = self._run_cli(["queens", "tail", "--hook", "agy", "--timeout", "0.1"])
-            self.assertEqual((rc, out, err), (0, "", ""))
+            self.assertEqual(self._run_cli(["queens", "tail", "--hook", "agy", "--timeout", "0.1"]), (0, "", ""))
 
-        rc, out, _ = self._run_cli(["queens", "tail", "--unread"])
-        self.assertEqual(rc, 0)
-        self.assertIn("guarded msg", out)
+        # C11: concurrent hooks deliver a message at most once (zero duplicates).
+        self.hub.msg_delay_s = 0.04
+        results: list[str] = []
+        res_lock = threading.Lock()
 
-    def test_watch_first_multi_room_and_cursor_persistence(self) -> None:
+        def run_parallel_drain() -> None:
+            client = queens.Client(self.hub.url, timeout=2.0)
+            st = queens.load_store(self.state_path)
+            rec = st["queens"]["alice:app"]
+            claimed = queens._drain_unread_rooms(
+                client,
+                [self.state_path],
+                rec["rooms"],
+                queen_id="alice:app",
+                cursors=rec["cursors"],
+                to="alice:app",
+                exclude_from="alice:app",
+            )
+            with res_lock:
+                results.extend(m["body"] for m in claimed)
+
+        threads = [threading.Thread(target=run_parallel_drain) for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        self.hub.msg_delay_s = 0.0
+        self.assertEqual(results, ["guarded msg"])
+
+    def test_hook_timeout_enforced_on_token_command_and_default(self) -> None:
+        rc, _, err = self._run_cli(["queens", "join", "--repo", "org/app", "--id", "alice:app"])
+        self.assertEqual(rc, 0, err)
+        # C7: slow token_command must be bounded by --timeout in hook mode.
+        cfg_path = self.root / "slow-cfg.yaml"
+        cfg_path.write_text(
+            f"queens:\n  url: {self.hub.url}\n  token_command: [python3, -c, 'import time; time.sleep(5)']\n",
+            encoding="utf-8",
+        )
+        t0 = time.monotonic()
+        with mock.patch.dict(os.environ, {"THEBEES_CONFIG": str(cfg_path)}):
+            rc, out, err = self._run_cli(["queens", "tail", "--hook", "agy", "--timeout", "0.2"])
+        elapsed = time.monotonic() - t0
+        self.assertEqual((rc, out, err), (0, "", ""))
+        self.assertLess(elapsed, 1.5)
+
+        # Verify default hook timeout is DEFAULT_HOOK_TIMEOUT (0.6s), not 30s.
+        seen_timeout: list[float | None] = []
+        orig_build = queens._build_client
+
+        def spy_build(args, qcfg, *, timeout=None):
+            seen_timeout.append(timeout)
+            return orig_build(args, qcfg, timeout=timeout)
+
+        with mock.patch.object(queens, "_build_client", side_effect=spy_build):
+            self._run_cli(["queens", "tail", "--hook", "agy"])
+        self.assertEqual(seen_timeout, [queens.DEFAULT_HOOK_TIMEOUT])
+
+    def test_watch_first_multi_room_and_broken_pipe_preserves_cursor(self) -> None:
         rc, _, err = self._run_cli(["queens", "join", "--repo", "org/app", "--room", "shared:ops", "--id", "alice:app"])
         self.assertEqual(rc, 0, err)
 
@@ -397,80 +500,156 @@ class QueensWakeupTests(unittest.TestCase):
         self.assertEqual(msg["body"], "wake from ops")
         self.assertEqual(msg["room"], "shared:ops")
 
-        # Cursor persisted: tail --unread sees nothing left!
         rc, out, _ = self._run_cli(["queens", "tail", "--unread"])
-        self.assertEqual(rc, store.RC_NONE)
-        self.assertEqual(out, "")
+        self.assertEqual((rc, out), (store.RC_NONE, ""))
 
-    def test_mcp_server_tools_and_live_channel_push(self) -> None:
-        out_buf = io.StringIO()
-        ns = argparse.Namespace(hub=self.hub.url, id="alice:mcp")
-        srv = queens_mcp.QueensMCPServer(ns, stdin=io.StringIO(""), stdout=out_buf, poll_interval=0.1)
+        # C1: broken stdout pipe exits cleanly WITHOUT advancing cursor so message is not lost.
+        class _BrokenStdout:
+            def write(self, _s: str) -> int:
+                raise BrokenPipeError()
+
+            def flush(self) -> None:
+                raise BrokenPipeError()
+
+        self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="must survive broken pipe")
+        with redirect_stdout(_BrokenStdout()), redirect_stderr(io.StringIO()):  # type: ignore[arg-type]
+            rc = cli.main(["queens", "watch", "--unread", "--json"])
+        self.assertEqual(rc, 0)
+        rc, out, _ = self._run_cli(["queens", "tail", "--unread"])
+        self.assertEqual(rc, 0)
+        self.assertIn("must survive broken pipe", out)
+
+    def test_mcp_opt_in_push_validation_worker_guard_and_429_recovery(self) -> None:
+        # C2: client without experimental claude/channel capability (and without --push) must NOT steal unread messages.
+        plain_out = io.StringIO()
+        plain_srv = queens_mcp.QueensMCPServer(
+            argparse.Namespace(hub=self.hub.url, id="alice:plain", push=False),
+            stdin=io.StringIO(""),
+            stdout=plain_out,
+            poll_interval=0.05,
+        )
         try:
-            init_resp = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            assert init_resp is not None
-            self.assertIn("claude/channel", init_resp["result"]["capabilities"]["experimental"])
-
-            tools_resp = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-            assert tools_resp is not None
-            names = {t["name"] for t in tools_resp["result"]["tools"]}
-            self.assertEqual(names, {"queens_join", "queens_send", "queens_tail", "queens_leave"})
-
-            join_resp = srv.handle_request({
+            plain_srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            plain_srv.handle_request({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "queens_join", "arguments": {"repos": ["org/app"]}},
+            })
+            self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:plain"], body="still unread for tail")
+            time.sleep(0.15)
+            self.assertEqual(plain_out.getvalue(), "")
+            tail_resp = plain_srv.handle_request({
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "queens_join", "arguments": {"repos": ["org/app"], "summary": "testing mcp"}},
+                "params": {"name": "queens_tail", "arguments": {}},
             })
-            assert join_resp is not None
-            self.assertFalse(join_resp["result"].get("isError", False))
-            self.assertIn("joined alice:mcp", join_resp["result"]["content"][0]["text"])
-
-            # Wait briefly for monitor thread to attach SSE, then post from peer and check pushed notification.
-            deadline = time.monotonic() + 3.0
-            while srv._active_key is None and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertIsNotNone(srv._active_key)
-
-            self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:mcp"], body="pushed over mcp channel")
-            pushed: dict | None = None
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                lines = [ln for ln in out_buf.getvalue().splitlines() if ln.strip()]
-                if lines:
-                    pushed = json.loads(lines[-1])
-                    break
-                time.sleep(0.05)
-            self.assertIsNotNone(pushed)
-            assert pushed is not None
-            self.assertEqual(pushed["method"], "notifications/claude/channel")
-            self.assertIn("pushed over mcp channel", pushed["params"]["content"])
-            self.assertEqual(pushed["params"]["meta"]["from"], "bob:app")
-
-            # Clean leave via MCP tool.
-            leave_resp = srv.handle_request({
+            assert tail_resp is not None
+            self.assertIn("still unread for tail", tail_resp["result"]["content"][0]["text"])
+            # Cursor was saved by queens_tail -> second call is empty.
+            tail_resp2 = plain_srv.handle_request({
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "tools/call",
-                "params": {"name": "queens_leave", "arguments": {}},
+                "params": {"name": "queens_tail", "arguments": {}},
             })
-            assert leave_resp is not None
-            self.assertIn("left alice:mcp", leave_resp["result"]["content"][0]["text"])
+            assert tail_resp2 is not None
+            self.assertIn("no unread messages", tail_resp2["result"]["content"][0]["text"])
+
+            # C9/P1/P2: workers (THEBEES_AGENT or SWARM_AGENT) cannot drain via MCP queens_tail.
+            for env_key in ("THEBEES_AGENT", "SWARM_AGENT"):
+                with mock.patch.dict(os.environ, {env_key: "w1"}):
+                    blocked = plain_srv.handle_request({
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {"name": "queens_tail", "arguments": {"id": "alice:plain"}},
+                    })
+                    assert blocked is not None
+                    self.assertTrue(blocked["result"].get("isError"))
+
+            # C10: malformed arguments return structured errors without crashing server.
+            bad_reqs = [
+                {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "queens_send", "arguments": "not-an-obj"}},
+                {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "queens_send", "arguments": {"room": "repo:org/app", "body": "hi", "to": "bob:pay"}}},
+                {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "queens_send", "arguments": {"room": "repo:org/app", "body": "hi", "refs": "sha=abc"}}},
+                {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "queens_tail", "arguments": {"limit": "ten"}}},
+                {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "queens_join", "arguments": {"repos": 5}}},
+            ]
+            for req in bad_reqs:
+                resp = plain_srv.handle_request(req)
+                assert resp is not None
+                self.assertTrue(resp["result"].get("isError"), f"expected isError for {req}")
+
+            plain_srv.handle_request({"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "queens_leave", "arguments": {}}})
+        finally:
+            plain_srv.close()
+
+        # Channel-capable client: pushes live SSE messages, skips self messages, and recovers after 429 (C6).
+        self.hub.stream_once_errors["repo:org/app"] = [429]
+        out_buf = io.StringIO()
+        srv = queens_mcp.QueensMCPServer(
+            argparse.Namespace(hub=self.hub.url, id="alice:mcp", push=False),
+            stdin=io.StringIO(""),
+            stdout=out_buf,
+            poll_interval=0.1,
+        )
+        try:
+            init_resp = srv.handle_request({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"capabilities": {"experimental": {"claude/channel": {}}}},
+            })
+            assert init_resp is not None
+            self.assertIn("claude/channel", init_resp["result"]["capabilities"]["experimental"])
+
+            srv.handle_request({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "queens_join", "arguments": {"repos": ["org/app"], "summary": "testing mcp"}},
+            })
+            self.hub.add_message("repo:org/app", sender="alice:mcp", body="self echo must not push")
+            self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:mcp"], body="pushed after 429")
+
+            pushed: list[dict] = []
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                lines = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
+                if lines:
+                    pushed = lines
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(pushed), 1)
+            self.assertEqual(pushed[0]["method"], "notifications/claude/channel")
+            self.assertIn("pushed after 429", pushed[0]["params"]["content"])
+            self.assertEqual(pushed[0]["params"]["meta"]["from"], "bob:app")
+
+            # Cursor was persisted after push so CLI tail --unread sees nothing left.
+            rc, out, _ = self._run_cli(["queens", "tail", "--unread", "--id", "alice:mcp"])
+            self.assertEqual((rc, out), (store.RC_NONE, ""))
         finally:
             srv.close()
 
-    def test_init_queens_hooks_idempotent_and_preserves_existing_settings(self) -> None:
+    def test_init_queens_hooks_idempotent_and_preserves_symlinks_and_mode(self) -> None:
         fake_home = self.root / "fake-home"
+        dotfiles = self.root / "dotfiles"
         (fake_home / ".claude").mkdir(parents=True)
         (fake_home / ".gemini" / "config").mkdir(parents=True)
         (fake_home / ".omp").mkdir(parents=True)
+        dotfiles.mkdir(parents=True)
 
-        # Pre-seed existing user hooks to verify merge never clobbers them.
-        claude_settings = fake_home / ".claude" / "settings.json"
-        claude_settings.write_text(json.dumps({
+        real_claude = dotfiles / "claude-settings.json"
+        real_claude.write_text(json.dumps({
             "theme": "dark",
             "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo user-stop"}]}]},
         }))
+        os.chmod(real_claude, 0o644)
+        claude_settings = fake_home / ".claude" / "settings.json"
+        claude_settings.symlink_to(real_claude)
+
         agy_hooks = fake_home / ".gemini" / "config" / "hooks.json"
         agy_hooks.write_text(json.dumps({
             "user-guard": {"PreInvocation": [{"type": "command", "command": "echo guard"}]},
@@ -478,30 +657,30 @@ class QueensWakeupTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"THEBEES_HOME": str(fake_home)}):
             first = setup.install_queens_hooks(["claude", "agy", "omp"], force=False)
-            by_h = {r["harness"]: r["status"] for r in first}
-            self.assertEqual(by_h, {"claude": "installed", "agy": "installed", "omp": "linked"})
+            self.assertEqual({r["harness"]: r["status"] for r in first}, {"claude": "installed", "agy": "installed", "omp": "linked"})
 
-            # Verify Claude preserved theme + existing Stop hook and added Queens hooks.
-            c_data = json.loads(claude_settings.read_text())
+            # C12: symlink preserved, dotfiles target updated in place, 0644 mode intact.
+            self.assertTrue(claude_settings.is_symlink())
+            self.assertEqual(claude_settings.resolve(), real_claude.resolve())
+            self.assertEqual(stat.S_IMODE(real_claude.stat().st_mode), 0o644)
+
+            c_data = json.loads(real_claude.read_text())
             self.assertEqual(c_data["theme"], "dark")
             self.assertEqual(len(c_data["hooks"]["Stop"]), 2)
-            self.assertTrue(setup._has_command(c_data["hooks"]["PostToolUse"], "thebees queens tail --hook claude-context"))
+            self.assertTrue(setup._has_command(c_data["hooks"]["UserPromptSubmit"], "thebees queens tail --hook claude-context --event UserPromptSubmit"))
+            self.assertTrue(setup._has_command(c_data["hooks"]["PostToolUse"], "thebees queens tail --hook claude-context --event PostToolUse"))
             self.assertTrue(setup._has_command(c_data["hooks"]["Stop"], "thebees queens tail --hook claude-stop"))
 
-            # Verify agy preserved user-guard and added thebees-queens.
             a_data = json.loads(agy_hooks.read_text())
             self.assertIn("user-guard", a_data)
             self.assertEqual(a_data["thebees-queens"], setup.AGY_QUEENS_HOOK)
 
-            # Verify OMP extension symlink points to bundled file.
             omp_link = fake_home / ".omp" / "agent" / "extensions" / "thebees-queens.ts"
             self.assertTrue(omp_link.is_symlink())
             self.assertTrue(omp_link.resolve().is_file())
 
-            # Second run is a clean idempotent no-op!
             second = setup.install_queens_hooks(["claude", "agy", "omp"], force=False)
-            by_h2 = {r["harness"]: r["status"] for r in second}
-            self.assertEqual(by_h2, {"claude": "already installed", "agy": "already installed", "omp": "already linked"})
+            self.assertEqual({r["harness"]: r["status"] for r in second}, {"claude": "already installed", "agy": "already installed", "omp": "already linked"})
 
 
 if __name__ == "__main__":

@@ -412,13 +412,14 @@ def _load_queens_config() -> dict:
     return cfg.get("queens") or {}
 
 
-def _run_token_command(cmd: list[str]) -> str:
+def _run_token_command(cmd: list[str], *, timeout: float | None = None) -> str:
+    cmd_timeout = 15.0 if timeout is None else min(15.0, float(timeout))
     try:
         res = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=cmd_timeout,
             stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -431,14 +432,14 @@ def _run_token_command(cmd: list[str]) -> str:
     return _validate_token(tok, "queens.token_command output")
 
 
-def _resolve_token(qcfg: dict) -> str:
+def _resolve_token(qcfg: dict, *, timeout: float | None = None) -> str:
     env_tok = os.environ.get("QUEENS_TOKEN", "")
     if env_tok:
         return _validate_token(env_tok, "QUEENS_TOKEN")
     cmd = qcfg.get("token_command")
     if not cmd:
         return ""
-    return _run_token_command(cmd)
+    return _run_token_command(cmd) if timeout is None else _run_token_command(cmd, timeout=timeout)
 
 def _dir_alias_key(path: Path) -> tuple[str, str]:
     try:
@@ -857,10 +858,15 @@ def _build_client(args: argparse.Namespace, qcfg: dict, *, timeout: float | None
     url = getattr(args, "hub", None) or os.environ.get("QUEENS_URL") or qcfg.get("url")
     if not url:
         raise QueensError(2, "set QUEENS_URL, --hub, or queens.url in thebees config")
-    token = _resolve_token(qcfg)
+    token = _resolve_token(qcfg, timeout=timeout)
     cmd = qcfg.get("token_command")
-    token_refresher = (lambda c=list(cmd): _run_token_command(c)) if (cmd and not os.environ.get("QUEENS_TOKEN")) else None
+    token_refresher = (
+        (lambda c=list(cmd), t=timeout: _run_token_command(c) if t is None else _run_token_command(c, timeout=t))
+        if (cmd and not os.environ.get("QUEENS_TOKEN"))
+        else None
+    )
     ca = getattr(args, "ca", None) or os.environ.get("QUEENS_CA") or qcfg.get("ca") or ""
+    eff_timeout = DEFAULT_TIMEOUT if timeout is None else timeout
     if str(url).startswith("discord://"):
         from thebees.queens_discord import DiscordClient
         return DiscordClient(
@@ -868,6 +874,7 @@ def _build_client(args: argparse.Namespace, qcfg: dict, *, timeout: float | None
             token=token,
             token_refresher=token_refresher,
             ca=os.path.expanduser(ca) if ca else "",
+            timeout=eff_timeout,
         )
     cert = getattr(args, "cert", None) or os.environ.get("QUEENS_CERT") or qcfg.get("cert") or ""
     key = getattr(args, "key", None) or os.environ.get("QUEENS_KEY") or qcfg.get("key") or ""
@@ -878,7 +885,7 @@ def _build_client(args: argparse.Namespace, qcfg: dict, *, timeout: float | None
         cert=os.path.expanduser(cert) if cert else "",
         key=os.path.expanduser(key) if key else "",
         ca=os.path.expanduser(ca) if ca else "",
-        timeout=DEFAULT_TIMEOUT if timeout is None else timeout,
+        timeout=eff_timeout,
     )
 
 
@@ -907,24 +914,31 @@ def _normalize_rooms(raw: object) -> list[str]:
     return out
 
 
-def _seed_room_cursors(client: Client, rooms: list[str], existing: dict[str, int]) -> dict[str, int]:
-    cursors = dict(existing)
-    missing = [r for r in rooms if r not in cursors]
-    if not missing:
-        return cursors
-    room_last: dict[str, int] = {}
+def _hub_room_last_ids(client: Client) -> dict[str, int] | None:
     try:
         data = client.call("GET", "/v1/rooms")
-        if isinstance(data, dict) and isinstance(data.get("rooms"), list):
-            for rm in data["rooms"]:
-                if isinstance(rm, dict) and isinstance(rm.get("room"), str):
-                    lid = _int_id(rm.get("last_id"))
-                    if lid is not None and lid >= 0:
-                        room_last[rm["room"]] = lid
     except QueensError:
-        pass
-    for r in missing:
-        cursors[r] = room_last.get(r, 0)
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("rooms"), list):
+        return None
+    room_last: dict[str, int] = {}
+    for rm in data["rooms"]:
+        if isinstance(rm, dict) and isinstance(rm.get("room"), str):
+            lid = _int_id(rm.get("last_id"))
+            if lid is not None and lid >= 0:
+                room_last[rm["room"]] = lid
+    return room_last
+
+
+def _seed_room_cursors(client: Client, rooms: list[str], existing: dict[str, int]) -> dict[str, int]:
+    cursors = dict(existing)
+    room_last = _hub_room_last_ids(client)
+    for r in rooms:
+        if r not in cursors:
+            cursors[r] = room_last.get(r, 0) if room_last is not None else 0
+        elif room_last is not None and cursors[r] > room_last.get(r, 0):
+            # Hub restarted (in-memory IDs reset below saved cursor): clamp to hub's current last_id.
+            cursors[r] = room_last.get(r, 0)
     return cursors
 
 
@@ -961,9 +975,18 @@ def _resolve_joined_record(
         return resolved, dict(owners[0][1]["queens"][resolved])
 
 
-def _advance_cursors(paths: list[Path], queen_id: str, updates: dict[str, int]) -> None:
+def _advance_cursors(
+    paths: list[Path],
+    queen_id: str,
+    updates: dict[str, int],
+    *,
+    reset_from: dict[str, int] | None = None,
+) -> dict[str, int]:
+    """Atomically advance saved cursors under lock and return the prior cursor per updated room."""
     if not queen_id or not updates:
-        return
+        return {}
+    prior: dict[str, int] = {}
+    resets = reset_from or {}
     with _lock_stores(paths, mode="mutate") as locked_paths:
         stores = _load_stores(paths)
         for p, st in stores:
@@ -971,11 +994,15 @@ def _advance_cursors(paths: list[Path], queen_id: str, updates: dict[str, int]) 
             if not isinstance(rec, dict):
                 continue
             if p not in locked_paths:
-                return
+                return prior
             cursors = _normalize_cursors(rec.get("cursors"))
             changed = False
             for room, msg_id in updates.items():
-                if msg_id > cursors.get(room, 0):
+                cur = cursors.get(room, 0)
+                do_reset = room in resets and cur == resets[room]
+                old = 0 if do_reset else cur
+                prior[room] = old
+                if do_reset or msg_id > cur:
                     cursors[room] = msg_id
                     changed = True
             if changed:
@@ -983,7 +1010,81 @@ def _advance_cursors(paths: list[Path], queen_id: str, updates: dict[str, int]) 
                 updated["cursors"] = cursors
                 st["queens"][queen_id] = updated
                 save_store(p, st)
-            return
+            return prior
+    return prior
+
+
+def _drain_unread_rooms(
+    client: Client,
+    paths: list[Path],
+    rooms: list[str],
+    *,
+    queen_id: str | None,
+    cursors: dict[str, int],
+    explicit_after: int | None = None,
+    limit: int = 50,
+    to: str = "",
+    exclude_from: str = "",
+    fail_partial: bool = True,
+) -> list[dict]:
+    """Fetch unread messages across `rooms`, resetting stale post-restart cursors and claiming atomically."""
+    reset_from: dict[str, int] = {}
+    effective_after: dict[str, int] = {}
+    if explicit_after is None and any(cursors.get(r, 0) > 0 for r in rooms):
+        room_last = _hub_room_last_ids(client)
+        if room_last is not None:
+            for r in rooms:
+                saved = cursors.get(r, 0)
+                hub_last = room_last.get(r, 0)
+                if saved > hub_last:
+                    effective_after[r] = 0
+                    reset_from[r] = saved
+                else:
+                    effective_after[r] = saved
+        else:
+            for r in rooms:
+                effective_after[r] = cursors.get(r, 0)
+    else:
+        for r in rooms:
+            effective_after[r] = explicit_after if explicit_after is not None else cursors.get(r, 0)
+
+    fetched_by_room: dict[str, list[dict]] = {}
+    cursor_updates: dict[str, int] = {}
+    first_err: QueensError | None = None
+    succeeded = 0
+
+    for room in rooms:
+        after = effective_after[room]
+        try:
+            msgs, max_id = _fetch_room_messages(
+                client, room, after=after, limit=limit, to=to, exclude_from=exclude_from,
+            )
+        except QueensError as exc:
+            if first_err is None:
+                first_err = exc
+            if not fail_partial and len(rooms) == 1:
+                raise
+            continue
+        succeeded += 1
+        fetched_by_room[room] = msgs
+        if queen_id and (room in reset_from or max_id > cursors.get(room, 0)):
+            cursor_updates[room] = max_id
+
+    if succeeded == 0 and first_err is not None:
+        raise first_err
+
+    if not queen_id or not cursor_updates:
+        return [m for rm in rooms for m in fetched_by_room.get(rm, [])]
+
+    prior = _advance_cursors(paths, queen_id, cursor_updates, reset_from=reset_from)
+    claimed: list[dict] = []
+    for rm in rooms:
+        floor = prior.get(rm, effective_after[rm])
+        for m in fetched_by_room.get(rm, []):
+            mid = _int_id(m.get("id"))
+            if mid is None or mid > floor:
+                claimed.append(m)
+    return claimed
 
 
 def _notify_macos(title: str, body: str) -> None:
@@ -1005,7 +1106,7 @@ def _read_hook_stdin() -> dict:
     if sys.stdin.isatty():
         return {}
     try:
-        raw = sys.stdin.read(65_536)
+        raw = sys.stdin.read(2_097_152)
     except OSError:
         return {}
     if not raw.strip():
@@ -1014,7 +1115,17 @@ def _read_hook_stdin() -> dict:
         parsed = json.loads(raw)
         return parsed if isinstance(parsed, dict) else {}
     except json.JSONDecodeError:
-        return {}
+        # Fallback for payloads exceeding the 2 MiB cap: extract only flat control/event keys.
+        out: dict[str, object] = {}
+        for key in ("hook_event_name", "agent_id", "terminationReason"):
+            m = re.search(rf'"{key}"\s*:\s*"([^"\\]*)"', raw)
+            if m:
+                out[key] = m.group(1)
+        for bkey in ("stop_hook_active", "continuationActive"):
+            m = re.search(rf'"{bkey}"\s*:\s*(true|false)', raw)
+            if m:
+                out[bkey] = m.group(1) == "true"
+        return out
 
 
 def _format_framed_block(messages: list[dict]) -> str:
@@ -1118,7 +1229,7 @@ def _register_queen(
             write_path, target_st = owners[0]
             prev_rec = target_st["queens"][qid]
             _check_existing_owner(prev_rec, qid, cwd, replace=replace)
-            if replace:
+            if replace and prev_rec.get("hub") == client.url:
                 prev_cursors = _normalize_cursors(prev_rec.get("cursors"))
         else:
             write_path, target_st = stores[0]
@@ -1186,12 +1297,13 @@ def _cmd_join(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
                         changed = True
                     if changed:
                         save_store(write_path, st)
-                    try:
-                        _put_queen(client, current)
-                    except QueensError as exc:
-                        if not exc.transient:
-                            raise
-                        sys.stderr.write(f"thebees queens join: keepalive failed ({field(str(exc))}); retrying\n")
+                    snapshot = dict(current)
+                try:
+                    _put_queen(client, snapshot)
+                except QueensError as exc:
+                    if not exc.transient:
+                        raise
+                    sys.stderr.write(f"thebees queens join: keepalive failed ({field(str(exc))}); retrying\n")
         except KeyboardInterrupt:
             return 0
         finally:
@@ -1309,7 +1421,7 @@ def _cmd_send(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
     return 0
 
 
-def _emit_hook_payload(hook_mode: str, messages: list[dict], stdin_data: dict) -> None:
+def _emit_hook_payload(hook_mode: str, messages: list[dict], stdin_data: dict, explicit_event: str = "") -> None:
     if not messages:
         return
     text = _format_framed_block(messages)
@@ -1318,7 +1430,7 @@ def _emit_hook_payload(hook_mode: str, messages: list[dict], stdin_data: dict) -
     elif hook_mode == "agy-stop":
         print(json.dumps({"decision": "continue", "reason": text}))
     elif hook_mode == "claude-context":
-        event_name = stdin_data.get("hook_event_name")
+        event_name = explicit_event or stdin_data.get("hook_event_name")
         if not isinstance(event_name, str) or not event_name.strip():
             event_name = "PostToolUse"
         print(json.dumps({
@@ -1378,23 +1490,34 @@ def _cmd_tail(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
 
     to = explicit_to or (qid if unread and qid else "")
     exclude_from = qid if (unread and qid) else ""
-    all_messages: list[dict] = []
-    cursor_updates: dict[str, int] = {}
 
-    for room in rooms:
-        after = explicit_after if explicit_after is not None else (cursors.get(room, 0) if unread else 0)
-        msgs, max_id = _fetch_room_messages(
-            client, room, after=after, limit=limit, to=to, exclude_from=exclude_from,
+    if unread:
+        all_messages = _drain_unread_rooms(
+            client,
+            paths,
+            rooms,
+            queen_id=qid,
+            cursors=cursors,
+            explicit_after=explicit_after,
+            limit=limit,
+            to=to,
+            exclude_from=exclude_from,
+            fail_partial=True,
         )
-        all_messages.extend(msgs)
-        if unread and qid and max_id > cursors.get(room, 0):
-            cursor_updates[room] = max_id
-
-    if unread and qid and cursor_updates:
-        _advance_cursors(paths, qid, cursor_updates)
+    else:
+        all_messages = []
+        for room in rooms:
+            msgs, _ = _fetch_room_messages(
+                client,
+                room,
+                after=explicit_after if explicit_after is not None else 0,
+                limit=limit,
+                to=to,
+            )
+            all_messages.extend(msgs)
 
     if hook_mode:
-        _emit_hook_payload(hook_mode, all_messages, stdin_data)
+        _emit_hook_payload(hook_mode, all_messages, stdin_data, getattr(args, "event", "") or "")
         return 0
 
     if unread and not all_messages:
@@ -1455,9 +1578,13 @@ def _stream_room_loop(
                     return
         except urllib.error.HTTPError as exc:
             detail = _format_http_error(exc)
-            if exc.code < 500 or once:
+            if (exc.code < 500 and exc.code != 429) or once:
                 raise QueensError(1, detail) from exc
             sys.stderr.write(f"thebees queens watch: {detail}; reconnecting\n")
+        except BrokenPipeError:
+            if stop_event is not None:
+                stop_event.set()
+            return
         except MalformedEventError as exc:
             if once:
                 raise QueensError(1, str(exc)) from exc
@@ -1526,14 +1653,20 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
             if stop_event.is_set():
                 return False
             mid = _int_id(message.get("id"))
+            if exclude_from and message.get("from") == exclude_from:
+                if track_cursor and qid and mid is not None:
+                    _advance_cursors(paths, qid, {room: mid})
+                return True
+            try:
+                if as_json:
+                    print(json.dumps(message), flush=True)
+                else:
+                    print(frame(message), flush=True)
+            except BrokenPipeError:
+                stop_event.set()
+                return False
             if track_cursor and qid and mid is not None:
                 _advance_cursors(paths, qid, {room: mid})
-            if exclude_from and message.get("from") == exclude_from:
-                return True
-            if as_json:
-                print(json.dumps(message), flush=True)
-            else:
-                print(frame(message), flush=True)
             if notify:
                 sender = field(message.get("from", "peer"))
                 body = field(message.get("body", ""))
@@ -1791,6 +1924,7 @@ def add_arguments(options: argparse.ArgumentParser) -> None:
     sub.add_argument("--id", help="joined queen id for cursor/room lookup")
     sub.add_argument("--unread", action="store_true", default=False, help="fetch unread peer messages since saved cursor, advance cursor, exit 10 if none")
     sub.add_argument("--hook", choices=HOOK_MODES, default=None, help="emit harness hook JSON (implies --unread, fails open silently)")
+    sub.add_argument("--event", default="", help="explicit Claude hook event name for --hook claude-context (e.g. UserPromptSubmit, PostToolUse)")
     sub.add_argument("--timeout", type=_positive_float, default=None, help="HTTP timeout in seconds (default: 0.6 with --hook, else 30)")
 
     sub = action("watch", "stream live messages from hub room(s) over SSE")
@@ -1805,6 +1939,7 @@ def add_arguments(options: argparse.ArgumentParser) -> None:
 
     sub = action("mcp", "run a stdlib stdio MCP server + Claude channel bridge for Queens")
     sub.add_argument("--id", help="default queen id (falls back to joined id for cwd)")
+    sub.add_argument("--push", action="store_true", default=False, help="push live SSE messages over notifications/claude/channel even if client omits experimental capability")
 
     sub = action("leave", "deregister this coordinator from the hub and remove local state")
     sub.add_argument("--id", help="queen id to deregister (default: joined id)")
@@ -1852,12 +1987,14 @@ def cmd_queens(args: argparse.Namespace) -> int:
         return _cmd_serve(args)
     if action == "mcp":
         from thebees import queens_mcp
-        return queens_mcp.run_mcp(args)
+        return queens_mcp.QueensMCPServer(args).serve_forever()
     hook_mode = getattr(args, "hook", None) if action == "tail" else None
     if hook_mode:
-        if os.environ.get("THEBEES_AGENT"):
+        if store.worker_agent_env():
             return 0
         stdin_data = _read_hook_stdin()
+        if stdin_data.get("agent_id"):
+            return 0
         if hook_mode == "claude-stop" and stdin_data.get("stop_hook_active") is True:
             return 0
         if hook_mode == "agy-stop":

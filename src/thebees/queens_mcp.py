@@ -2,21 +2,18 @@
 
 Exposes `queens_join`, `queens_send`, `queens_tail`, and `queens_leave` over newline-delimited
 JSON-RPC 2.0 on stdin/stdout, and advertises `capabilities.experimental["claude/channel"]` so
-Claude Code (`--channels`) receives live `notifications/claude/channel` pushes the moment a
-peer queen posts to any room the local session has joined (via MCP or CLI `thebees queens join`).
+channel-capable clients (or servers started with `--push`) receive live
+`notifications/claude/channel` pushes over SSE once joined.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import threading
-import time
-from pathlib import Path
 from typing import Any, TextIO
 
-from thebees import queens, spawn
+from thebees import queens, spawn, store
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "thebees-queens", "version": "0.1.0"}
@@ -29,7 +26,7 @@ CHANNEL_INSTRUCTIONS = (
 TOOLS = [
     {
         "name": "queens_join",
-        "description": "Register this coordinator session on the Queens hub and start pushing peer messages over the channel.",
+        "description": "Register this coordinator session on the Queens hub.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -86,8 +83,44 @@ TOOLS = [
 ]
 
 
+def _opt_str(arguments: dict[str, Any], key: str, default: str = "") -> str:
+    val = arguments.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, str):
+        raise ValueError(f"{key} must be a string")
+    return val
+
+
+def _opt_str_list(arguments: dict[str, Any], key: str) -> list[str]:
+    val = arguments.get(key)
+    if val is None:
+        return []
+    if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
+        raise ValueError(f"{key} must be a list of strings")
+    return list(val)
+
+
+def _opt_dict(arguments: dict[str, Any], key: str) -> dict[str, Any]:
+    val = arguments.get(key)
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        raise ValueError(f"{key} must be an object")
+    return dict(val)
+
+
+def _opt_pos_int(arguments: dict[str, Any], key: str, default: int) -> int:
+    val = arguments.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, int) or isinstance(val, bool) or val < 1:
+        raise ValueError(f"{key} must be a positive integer")
+    return val
+
+
 class QueensMCPServer:
-    """Newline-delimited JSON-RPC 2.0 MCP server with background Queens SSE push."""
+    """Newline-delimited JSON-RPC 2.0 MCP server with opt-in Queens SSE push."""
 
     def __init__(
         self,
@@ -101,6 +134,7 @@ class QueensMCPServer:
         self.stdin = stdin or sys.stdin
         self.stdout = stdout or sys.stdout
         self.poll_interval = poll_interval
+        self._push_enabled = bool(getattr(args, "push", False))
         self._write_lock = threading.Lock()
         self._stop = threading.Event()
         self._reload = threading.Event()
@@ -110,13 +144,17 @@ class QueensMCPServer:
         self._active_lock = threading.Lock()
         self._monitor_thread: threading.Thread | None = None
 
-    def send(self, payload: dict[str, Any]) -> None:
+    def send(self, payload: dict[str, Any]) -> bool:
         line = json.dumps(payload, separators=(",", ":")) + "\n"
         with self._write_lock:
-            self.stdout.write(line)
-            self.stdout.flush()
+            try:
+                self.stdout.write(line)
+                self.stdout.flush()
+                return True
+            except OSError:
+                return False
 
-    def _push_channel_message(self, room: str, message: dict[str, Any]) -> None:
+    def _push_channel_message(self, room: str, message: dict[str, Any]) -> bool:
         content = queens._format_framed_block([message])
         meta = {
             "room": str(room),
@@ -126,7 +164,7 @@ class QueensMCPServer:
             "id": str(message.get("id", "")),
             "topic": str(message.get("topic", "")),
         }
-        self.send({
+        return self.send({
             "jsonrpc": "2.0",
             "method": "notifications/claude/channel",
             "params": {"content": content, "meta": meta},
@@ -141,7 +179,7 @@ class QueensMCPServer:
         self._active_key = None
 
     def _sync_subscription(self) -> None:
-        if os.environ.get("THEBEES_AGENT"):
+        if not self._push_enabled or store.worker_agent_env():
             return
         try:
             qcfg = queens._load_queens_config()
@@ -155,7 +193,7 @@ class QueensMCPServer:
         desired = (qid, rooms) if (qid and rooms) else None
 
         with self._active_lock:
-            if desired == self._active_key:
+            if desired == self._active_key and all(t.is_alive() for t in self._stream_threads):
                 return
             self._stop_streams()
             if desired is None:
@@ -166,6 +204,7 @@ class QueensMCPServer:
                 return
             assert qid is not None and rec is not None
             cursors = queens._normalize_cursors(rec.get("cursors"))
+            room_last = queens._hub_room_last_ids(client)
             stop_ev = self._stream_stop
             self._active_key = desired
 
@@ -173,18 +212,25 @@ class QueensMCPServer:
                 if stop_ev.is_set() or self._stop.is_set():
                     return False
                 mid = queens._int_id(msg.get("id"))
+                if msg.get("from") == qid:
+                    if mid is not None:
+                        try:
+                            queens._advance_cursors(paths, qid, {rm: mid})
+                        except queens.QueensError:
+                            pass
+                    return True
+                if not self._push_channel_message(rm, msg):
+                    return False
                 if mid is not None:
                     try:
                         queens._advance_cursors(paths, qid, {rm: mid})
                     except queens.QueensError:
                         pass
-                if msg.get("from") == qid:
-                    return True
-                self._push_channel_message(rm, msg)
                 return True
 
             for rm in rooms:
-                start_id = cursors.get(rm, 0)
+                saved = cursors.get(rm, 0)
+                start_id = 0 if (room_last is not None and saved > room_last.get(rm, 0)) else saved
                 t = threading.Thread(
                     target=self._run_room_watcher,
                     args=(client, rm, start_id, qid, on_msg, stop_ev),
@@ -202,10 +248,18 @@ class QueensMCPServer:
         on_msg,
         stop_ev: threading.Event,
     ) -> None:
-        try:
-            queens._stream_room_loop(client, room, after, to, False, on_msg, stop_ev)
-        except queens.QueensError:
-            pass
+        backoff = 1.0
+        while not stop_ev.is_set() and not self._stop.is_set():
+            try:
+                queens._stream_room_loop(client, room, after, to, False, on_msg, stop_ev)
+                break
+            except queens.QueensError:
+                if stop_ev.wait(backoff):
+                    break
+                backoff = min(backoff * 2.0, 30.0)
+        with self._active_lock:
+            if stop_ev is self._stream_stop:
+                self._active_key = None
 
     def _monitor_loop(self) -> None:
         while not self._stop.is_set():
@@ -214,7 +268,7 @@ class QueensMCPServer:
             self._reload.clear()
 
     def start_monitor(self) -> None:
-        if self._monitor_thread is not None:
+        if not self._push_enabled or self._monitor_thread is not None:
             return
         self._monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
         self._monitor_thread.start()
@@ -226,7 +280,7 @@ class QueensMCPServer:
             self._stop_streams()
 
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        if name in ("queens_join", "queens_send", "queens_leave"):
+        if name in ("queens_join", "queens_send", "queens_tail", "queens_leave"):
             if spawn.refuse_if_worker(f"queens mcp {name}") is not None:
                 return {"isError": True, "content": [{"type": "text", "text": "refused: coordinator-only tool"}]}
         qcfg = queens._load_queens_config()
@@ -234,19 +288,22 @@ class QueensMCPServer:
         client = queens._build_client(self.args, qcfg)
 
         if name == "queens_join":
+            replace = arguments.get("replace", True)
+            if not isinstance(replace, bool):
+                raise ValueError("replace must be a boolean")
             ns = argparse.Namespace(
-                id=arguments.get("id") or getattr(self.args, "id", None),
-                repo=list(arguments.get("repos") or []),
-                room=list(arguments.get("rooms") or []),
-                env=str(arguments.get("env") or ""),
-                branch=str(arguments.get("branch") or ""),
-                summary=str(arguments.get("summary") or ""),
+                id=_opt_str(arguments, "id") or getattr(self.args, "id", None),
+                repo=_opt_str_list(arguments, "repos"),
+                room=_opt_str_list(arguments, "rooms"),
+                env=_opt_str(arguments, "env"),
+                branch=_opt_str(arguments, "branch"),
+                summary=_opt_str(arguments, "summary"),
                 touching=[],
                 status="working",
-                harness=str(arguments.get("harness") or "mcp"),
-                model=str(arguments.get("model") or ""),
+                harness=_opt_str(arguments, "harness", "mcp"),
+                model=_opt_str(arguments, "model"),
                 keepalive=False,
-                replace=bool(arguments.get("replace", True)),
+                replace=replace,
                 json=False,
             )
             rec, state, _, _ = queens._register_queen(client, ns, qcfg, paths)
@@ -255,58 +312,57 @@ class QueensMCPServer:
             return {"content": [{"type": "text", "text": f"joined {rec.get('queen_id', state['queen_id'])} (rooms: {rooms})"}]}
 
         if name == "queens_send":
-            room = str(arguments.get("room") or "")
-            body = str(arguments.get("body") or "").strip()
+            room = _opt_str(arguments, "room")
+            body = _opt_str(arguments, "body").strip()
             if not room or not body:
                 return {"isError": True, "content": [{"type": "text", "text": "room and body are required"}]}
-            explicit_id = arguments.get("id") or getattr(self.args, "id", None)
-            qid, _ = queens._resolve_joined_record(paths, explicit_id, qcfg)
+            explicit_id = _opt_str(arguments, "id") or getattr(self.args, "id", None)
+            qid, _ = queens._resolve_joined_record(paths, explicit_id, qcfg, cwd_only=not explicit_id)
             sender = qid or explicit_id or queens.default_id(qcfg)
-            kind = str(arguments.get("kind") or "fyi")
+            kind = _opt_str(arguments, "kind", "fyi")
             if kind not in queens.KINDS:
                 return {"isError": True, "content": [{"type": "text", "text": f"invalid kind {kind!r}"}]}
             payload = {
                 "from": sender,
-                "to": list(arguments.get("to") or []),
-                "cc": list(arguments.get("cc") or []),
+                "to": _opt_str_list(arguments, "to"),
+                "cc": _opt_str_list(arguments, "cc"),
                 "kind": kind,
-                "topic": str(arguments.get("topic") or ""),
+                "topic": _opt_str(arguments, "topic"),
                 "body": body,
-                "refs": dict(arguments.get("refs") or {}),
+                "refs": _opt_dict(arguments, "refs"),
             }
             rec = client.call("POST", f"{queens.room_path(room)}/messages", payload)
             mid = rec.get("id") if isinstance(rec, dict) else "?"
             return {"content": [{"type": "text", "text": f"sent #{mid} to {room} ({kind})"}]}
 
         if name == "queens_tail":
-            explicit_id = arguments.get("id") or getattr(self.args, "id", None)
-            qid, rec = queens._resolve_joined_record(paths, explicit_id, qcfg)
-            rooms = queens._normalize_rooms(list(arguments.get("rooms") or []))
+            explicit_id = _opt_str(arguments, "id") or getattr(self.args, "id", None)
+            qid, rec = queens._resolve_joined_record(paths, explicit_id, qcfg, cwd_only=not explicit_id)
+            rooms = queens._normalize_rooms(_opt_str_list(arguments, "rooms"))
             if not rooms and rec:
                 rooms = queens._normalize_rooms(rec.get("rooms"))
             if not rooms:
                 return {"content": [{"type": "text", "text": "no unread messages (not joined to any room)"}]}
             cursors = queens._normalize_cursors(rec.get("cursors")) if rec else {}
-            limit = int(arguments.get("limit") or 50)
-            to = qid or ""
-            msgs: list[dict[str, Any]] = []
-            updates: dict[str, int] = {}
-            for rm in rooms:
-                batch, max_id = queens._fetch_room_messages(
-                    client, rm, after=cursors.get(rm, 0), limit=limit, to=to, exclude_from=qid or "",
-                )
-                msgs.extend(batch)
-                if qid and max_id > cursors.get(rm, 0):
-                    updates[rm] = max_id
-            if qid and updates:
-                queens._advance_cursors(paths, qid, updates)
+            limit = _opt_pos_int(arguments, "limit", 50)
+            msgs = queens._drain_unread_rooms(
+                client,
+                paths,
+                rooms,
+                queen_id=qid,
+                cursors=cursors,
+                limit=limit,
+                to=qid or "",
+                exclude_from=qid or "",
+                fail_partial=True,
+            )
             if not msgs:
                 return {"content": [{"type": "text", "text": "no unread messages"}]}
             return {"content": [{"type": "text", "text": queens._format_framed_block(msgs)}]}
 
         if name == "queens_leave":
             ns = argparse.Namespace(
-                id=arguments.get("id") or getattr(self.args, "id", None),
+                id=_opt_str(arguments, "id") or getattr(self.args, "id", None),
                 json=False,
             )
             queen_id = queens._deregister_queen(client, ns, qcfg, paths)
@@ -318,9 +374,21 @@ class QueensMCPServer:
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:
         method = req.get("method")
         req_id = req.get("id")
-        params = req.get("params") or {}
+        raw_params = req.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            if req_id is None:
+                return None
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "params must be an object"}}
 
         if method == "initialize":
+            caps = params.get("capabilities")
+            exp = caps.get("experimental") if isinstance(caps, dict) else None
+            if isinstance(exp, dict) and "claude/channel" in exp:
+                self._push_enabled = True
             self.start_monitor()
             return {
                 "jsonrpc": "2.0",
@@ -343,9 +411,20 @@ class QueensMCPServer:
         if method == "tools/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
         if method == "tools/call":
+            raw_args = params.get("arguments")
+            if raw_args is None:
+                tool_args: dict[str, Any] = {}
+            elif isinstance(raw_args, dict):
+                tool_args = raw_args
+            else:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"isError": True, "content": [{"type": "text", "text": "arguments must be an object"}]},
+                }
             try:
-                result = self._call_tool(str(params.get("name") or ""), dict(params.get("arguments") or {}))
-            except queens.QueensError as exc:
+                result = self._call_tool(str(params.get("name") or ""), tool_args)
+            except (queens.QueensError, ValueError, TypeError) as exc:
                 result = {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
         if req_id is None:
@@ -374,15 +453,10 @@ class QueensMCPServer:
                 if not isinstance(req, dict):
                     continue
                 resp = self.handle_request(req)
-                if resp is not None:
-                    self.send(resp)
+                if resp is not None and not self.send(resp):
+                    break
         except KeyboardInterrupt:
             pass
         finally:
             self.close()
         return 0
-
-
-def run_mcp(args: argparse.Namespace) -> int:
-    server = QueensMCPServer(args)
-    return server.serve_forever()

@@ -15,7 +15,6 @@ type ExtensionAPI = {
 		message: CustomMessagePayload,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
 	): void;
-	logger?: { info?(msg: string, meta?: Record<string, unknown>): void };
 };
 
 const NOTICE =
@@ -101,7 +100,7 @@ function framePeerMessage(msg: Record<string, unknown>): string {
 }
 
 export default function thebeesQueens(pi: ExtensionAPI) {
-	if (process.env.THEBEES_AGENT) return;
+	if (process.env.THEBEES_AGENT || process.env.SWARM_AGENT) return;
 
 	let activeKey: string | null = null;
 	let child: ReturnType<typeof Bun.spawn> | null = null;

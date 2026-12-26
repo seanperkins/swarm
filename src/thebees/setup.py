@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -202,8 +203,8 @@ def link_skills(root, detected, force):
 # ---- Queens auto-notification hooks & OMP extension ------------------------
 
 CLAUDE_QUEENS_HOOKS = {
-    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "thebees queens tail --hook claude-context"}]}],
-    "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "thebees queens tail --hook claude-context"}]}],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "thebees queens tail --hook claude-context --event UserPromptSubmit"}]}],
+    "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "thebees queens tail --hook claude-context --event PostToolUse"}]}],
     "Stop": [{"hooks": [{"type": "command", "command": "thebees queens tail --hook claude-stop"}]}],
 }
 AGY_QUEENS_HOOK = {
@@ -213,14 +214,20 @@ AGY_QUEENS_HOOK = {
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    target = path.resolve() if path.is_symlink() else path
+    mode: int | None = None
+    if target.exists():
+        mode = stat.S_IMODE(target.stat().st_mode)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, indent=2)
             handle.write("\n")
-        os.replace(tmp, path)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, target)
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
@@ -232,8 +239,6 @@ def _has_command(entries: object, command: str) -> bool:
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("command") == command:
-            return True
         for sub in entry.get("hooks", []) if isinstance(entry.get("hooks"), list) else []:
             if isinstance(sub, dict) and sub.get("command") == command:
                 return True
