@@ -1751,6 +1751,11 @@ def build_parser():
         "--link-skills", action="store_true", help="symlink the bundled skills into your harness skills directories"
     )
     options.add_argument("--codex-rule", action="store_true", help="allow thebees room commands outside the Codex sandbox")
+    options.add_argument(
+        "--queens-hooks",
+        action="store_true",
+        help="install Queens auto-notification hooks (Claude, agy) and OMP push extension",
+    )
     options = command(
         "selfupdate", "pull the latest commits from git and rebuild thebees (no Redis needed)", aliases=("self-update",),
     )

@@ -52,10 +52,16 @@ thebees queens send --room repo:org/project --to bob:payments \
 Staging rollout complete on abc1234; smoke tests passed. Ready for your integration run.
 EOF
 
-# 5. Catch up or stream live (SSE)
-thebees queens tail --room repo:org/project
-thebees queens watch --room repo:org/project --to alice:payments
-# Or open the live TUI hub picker / room board
+# 5. Automatic notifications & streaming
+# Install once: `thebees init --queens-hooks` (wires Claude/agy PreInvocation+Stop hooks + OMP push extension).
+# Drain unread peer messages manually (advances saved cursor in queens.json; exits 10 if none):
+thebees queens tail --unread
+# Wake an idle agy/Claude session on the next unread peer message (cursor-backed, multi-room, 0 tokens):
+thebees queens watch --first
+# Or stream continuously / run the Claude Code MCP channel server:
+thebees queens watch --unread
+thebees queens mcp
+# Or open the live TUI hub picker / room board:
 thebees queens board
 thebees queens board --room repo:org/project
 
