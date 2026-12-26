@@ -34,6 +34,8 @@ class _MiniHub:
         self.stream_once_errors: dict[str, list[int]] = {}
         self.stream_opens: int = 0
         self.msg_delay_s: float = 0.0
+        self.msg_hang_event: threading.Event | None = None
+        self.msg_requests: int = 0
         hub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -121,6 +123,12 @@ class _MiniHub:
                     room = urllib.parse.unquote(
                         parsed.path.removeprefix("/v1/rooms/").removesuffix("/messages")
                     )
+                    with hub.lock:
+                        hub.msg_requests += 1
+                    hang_ev = hub.msg_hang_event
+                    if hang_ev is not None:
+                        hang_ev.wait(5.0)
+                        return
                     if hub.msg_delay_s > 0:
                         time.sleep(hub.msg_delay_s)
                     if room in hub.room_errors:
@@ -521,6 +529,21 @@ class QueensWakeupTests(unittest.TestCase):
                 conn.close()
             t_hang.join(timeout=1.0)
 
+        # /v1/rooms answers 200 OK while /messages hangs: must break after 1 room timeout.
+        hang_ev = threading.Event()
+        self.hub.msg_requests = 0
+        self.hub.msg_hang_event = hang_ev
+        try:
+            t0 = time.monotonic()
+            rc, out, err = self._run_cli(["queens", "tail", "--hook", "agy", "--timeout", "0.2"])
+            elapsed = time.monotonic() - t0
+            self.assertEqual((rc, out, err), (0, "", ""))
+            self.assertEqual(self.hub.msg_requests, 1)
+            self.assertLess(elapsed, 0.75)
+        finally:
+            self.hub.msg_hang_event = None
+            hang_ev.set()
+
         # Slow but healthy remote hub (200ms per room, 3 rooms) delivers all 3 without starvation.
         rc, _, err = self._run_cli(["queens", "join", "--repo", "org/r1", "--room", "org:r2", "--room", "org:r3", "--id", "alice:slow", "--replace"])
         self.assertEqual(rc, 0, err)
@@ -791,8 +814,6 @@ class QueensWakeupTests(unittest.TestCase):
             self.assertEqual({r["harness"]: r["status"] for r in second}, {"claude": "already installed", "agy": "already installed", "omp": "already linked"})
 
     def test_events_single_packet_buffered_header_and_stop_event(self) -> None:
-        import socket
-
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(("127.0.0.1", 0))

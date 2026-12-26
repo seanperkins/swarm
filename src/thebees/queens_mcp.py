@@ -202,9 +202,7 @@ class QueensMCPServer:
             if desired == self._active_key and all(t.is_alive() for t in self._stream_threads):
                 return
             old_threads = self._detach_streams_locked()
-            if desired is None:
-                pass
-            else:
+            if desired is not None:
                 try:
                     client = queens._build_client(self.args, qcfg)
                 except queens.QueensError:
