@@ -252,6 +252,11 @@ class WakeCollector:
         return kept, ((omitted, since_id) if omitted > 0 else None)
 
 
+def _is_readonly_agy(w):
+    seat = getattr(w, "seat", None) or {}
+    return seat.get("kind") == "agy" and not thebees_config.writes(seat)
+
+
 class Worker:
     # True while an idle `/compact` runs: a stop then is not a cut-off turn.
     compacting = False
@@ -399,10 +404,6 @@ class Worker:
         except FileNotFoundError:
             return ""
 
-    def _is_readonly_agy(self):
-        seat = getattr(self, "seat", None) or {}
-        return seat.get("kind") == "agy" and not thebees_config.writes(seat)
-
     def clean_agy_conversation(self, sid):
         seat = getattr(self, "seat", None) or {}
         if not sid or seat.get("kind") != "agy":
@@ -422,7 +423,7 @@ class Worker:
             return False
         with contextlib.suppress(FileNotFoundError, OSError):
             os.remove(self.session_path())
-        return self.clean_agy_conversation(sid)
+        return Worker.clean_agy_conversation(self, sid)
 
     def save_session(self, sid):
         if sid:
@@ -962,7 +963,7 @@ class Worker:
             sid = ""
         elif not sid and (failover_reason := self.read_failover_note()):
             prompt = self.cold_context_prefix(failover_reason, incoming_ids=incoming_ids) + prompt
-        elif not sid and not self._is_readonly_agy() and self.has_earlier_turns():
+        elif not sid and not _is_readonly_agy(self) and self.has_earlier_turns():
             prompt = self.catch_up_note("Your earlier session is not available.") + self.memory_note() + "\n\n" + prompt
         elif sid:
             if not (retry or cut_off) and self.idle_compact_due(sid):
@@ -1087,7 +1088,7 @@ class Worker:
         parsed = parse_output(stdout)
         rotating = getattr(self, "cold_rotating", False)
         sid = parsed["session"] or self.created_session()
-        readonly_agy = self._is_readonly_agy()
+        readonly_agy = _is_readonly_agy(self)
         commit_session = save and (not rotating or bool(sid))
         if commit_session:
             if not readonly_agy:
@@ -1119,7 +1120,7 @@ class Worker:
             usage = self.priced_total([usage, *compactions.values()])
         self.record_usage(usage, count_turn=count_turn, counted=counted)
         if readonly_agy and sid:
-            self.clean_agy_conversation(sid)
+            Worker.clean_agy_conversation(self, sid)
         return parsed
 
     def created_session(self):
@@ -2056,7 +2057,7 @@ class Worker:
     def retire(self, finished):
         self.flush_compactions()
         first_line = (finished["body"].strip().splitlines() or [""])[0][:200]
-        self.cleanup_agy_session()
+        Worker.cleanup_agy_session(self)
         self.set_state("retired", doing=first_line)
         return 0
 
