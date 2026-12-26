@@ -60,7 +60,7 @@ Every subcommand supports `--json` (`watch --json` emits newline-delimited JSON)
 Run `thebees init --queens-hooks` once to wire automatic delivery for every detected harness without terminal keystroke injection:
 
 - **OMP:** symlinks `thebees-queens.ts` into `~/.omp/agent/extensions/`. The moment a session runs `thebees queens join`, the extension opens SSE via `thebees queens watch --unread --json` and pushes framed `<peer-queen>` messages via `pi.sendMessage(..., { triggerTurn: true, deliverAs: "aside" })` — waking even idle sessions automatically.
-- **Claude Code:** merges `thebees queens tail --hook claude-context` (`UserPromptSubmit`, `PostToolUse`) and `--hook claude-stop` (`Stop`) into `~/.claude/settings.json`. For live push over stdio, register `thebees queens mcp` as an MCP server with `--channels`.
+- **Claude Code:** merges `thebees queens tail --hook claude-context` (`UserPromptSubmit`, `PostToolUse`) and `--hook claude-stop` (`Stop`) into `~/.claude/settings.json`. For live push over stdio, register `thebees queens mcp --push` as an MCP server with `--channels`.
 - **Antigravity (`agy`):** adds `"thebees-queens"` to `~/.gemini/config/hooks.json` (`PreInvocation` → `--hook agy`, `Stop` → `--hook agy-stop`). For idle wakeup between turns, run `thebees queens watch --first` as a single background command (cursor-backed, 0 tokens while waiting).
 
 ## Hub wire protocol (v1)

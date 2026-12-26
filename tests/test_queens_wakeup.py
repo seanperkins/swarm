@@ -5,6 +5,7 @@ import argparse
 import io
 import json
 import os
+import socket
 import stat
 import tempfile
 import threading
@@ -304,11 +305,9 @@ class QueensWakeupTests(unittest.TestCase):
         st = queens.load_store(self.state_path)
         self.assertEqual(st["queens"]["alice:app"]["cursors"]["repo:org/app"], 2)
 
-        # Monotonicity guard: smaller cursor cannot overwrite a higher one.
         queens._advance_cursors([self.state_path], "alice:app", {"repo:org/app": 1})
         self.assertEqual(queens.load_store(self.state_path)["queens"]["alice:app"]["cursors"]["repo:org/app"], 2)
 
-        # Unread post before --replace MUST NOT be skipped by --replace on the same hub.
         self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="survives replace")
         self.hub.add_message("shared:ops", sender="carol:ops", body="db migration done")
         rc, _, err = self._run_cli(["queens", "join", "--repo", "org/app", "--room", "shared:ops", "--id", "alice:app", "--replace"])
@@ -319,17 +318,25 @@ class QueensWakeupTests(unittest.TestCase):
         self.assertIn("db migration done", out)
         self.assertIn("<peer-queen ", out)
 
-        # C3: in-memory hub restart resets IDs to 1 while saved cursor is 3; new #1/#2 must still deliver.
         self.hub.reset_in_memory()
         self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="post after restart 1")
         self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="post after restart 2")
+        rc, _, err = self._run_cli(["queens", "join", "--repo", "org/app", "--id", "alice:app", "--replace"])
+        self.assertEqual(rc, 0, err)
         rc, out, err = self._run_cli(["queens", "tail", "--unread"])
         self.assertEqual(rc, 0, err)
         self.assertIn("post after restart 1", out)
         self.assertIn("post after restart 2", out)
         self.assertEqual(queens.load_store(self.state_path)["queens"]["alice:app"]["cursors"]["repo:org/app"], 2)
 
-        # C3: switching hubs resets stale cursor instead of inheriting old hub's high watermark.
+        # Hub restart with watch --first when saved cursor > hub last_id.
+        queens._advance_cursors([self.state_path], "alice:app", {"repo:org/app": 10})
+        self.hub.reset_in_memory()
+        self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="watch after restart")
+        rc, out, err = self._run_cli(["queens", "watch", "--first", "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out.strip())["body"], "watch after restart")
+
         hub2 = _MiniHub()
         try:
             queens._advance_cursors([self.state_path], "alice:app", {"repo:org/app": 30})
@@ -477,6 +484,41 @@ class QueensWakeupTests(unittest.TestCase):
         with mock.patch.object(queens, "_build_client", side_effect=spy_build):
             self._run_cli(["queens", "tail", "--hook", "agy"])
         self.assertEqual(seen_timeout, [queens.DEFAULT_HOOK_TIMEOUT])
+
+        # Hanging hub across 6 rooms must stay within one hook timeout budget.
+        hang_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        hang_sock.bind(("127.0.0.1", 0))
+        hang_sock.listen(8)
+        hang_port = hang_sock.getsockname()[1]
+        accepted: list[socket.socket] = []
+
+        def accept_and_hang() -> None:
+            hang_sock.settimeout(0.2)
+            while True:
+                try:
+                    conn, _ = hang_sock.accept()
+                    accepted.append(conn)
+                except (TimeoutError, OSError):
+                    break
+
+        t_hang = threading.Thread(target=accept_and_hang, daemon=True)
+        t_hang.start()
+        try:
+            st = queens.load_store(self.state_path)
+            st["queens"]["alice:app"]["rooms"] = [f"r{i}" for i in range(6)]
+            st["queens"]["alice:app"]["cursors"] = {f"r{i}": 5 for i in range(6)}
+            queens.save_store(self.state_path, st)
+            t0 = time.monotonic()
+            with mock.patch.dict(os.environ, {"QUEENS_URL": f"http://127.0.0.1:{hang_port}"}):
+                rc, out, err = self._run_cli(["queens", "tail", "--hook", "agy", "--timeout", "0.2"])
+            elapsed = time.monotonic() - t0
+            self.assertEqual((rc, out, err), (0, "", ""))
+            self.assertLess(elapsed, 0.75)
+        finally:
+            hang_sock.close()
+            for conn in accepted:
+                conn.close()
+            t_hang.join(timeout=1.0)
 
     def test_watch_first_multi_room_and_broken_pipe_preserves_cursor(self) -> None:
         rc, _, err = self._run_cli(["queens", "join", "--repo", "org/app", "--room", "shared:ops", "--id", "alice:app"])
@@ -630,8 +672,55 @@ class QueensWakeupTests(unittest.TestCase):
             # Cursor was persisted after push so CLI tail --unread sees nothing left.
             rc, out, _ = self._run_cli(["queens", "tail", "--unread", "--id", "alice:mcp"])
             self.assertEqual((rc, out), (store.RC_NONE, ""))
+
+            # Watcher threads exit cleanly on queens_leave (zero leaked SSE connections).
+            old_threads = list(srv._stream_threads)
+            self.assertTrue(len(old_threads) >= 1)
+            srv.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "queens_leave", "arguments": {}}})
+            deadline = time.monotonic() + 2.0
+            while any(t.is_alive() for t in old_threads) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(any(t.is_alive() for t in old_threads))
         finally:
             srv.close()
+
+        # Mid-stream non-429 error retries without replaying already-pushed messages.
+        replay_out = io.StringIO()
+        calls = {"n": 0}
+        orig_events = queens.Client.events
+
+        def flaky_events(client_self, room, after=0, to="", **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                yield {"id": 1, "room": room, "from": "bob:app", "owner": "bob@example.com", "kind": "fyi", "topic": "", "body": "once only", "refs": {}}
+                raise queens.QueensError(1, "403 transient")
+            yield from orig_events(client_self, room, after=after, to=to, **kw)
+
+        srv2 = queens_mcp.QueensMCPServer(
+            argparse.Namespace(hub=self.hub.url, id="alice:noreplay", push=True),
+            stdin=io.StringIO(""),
+            stdout=replay_out,
+            poll_interval=0.1,
+        )
+        try:
+            self.hub.reset_in_memory()
+            self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:noreplay"], body="once only")
+            with mock.patch.object(queens.Client, "events", flaky_events):
+                srv2.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+                srv2.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "queens_join", "arguments": {"repos": ["org/app"]}}})
+                # Seed cursor back to 0 so flaky_events yields #1 and retry queries after=1.
+                st = queens.load_store(self.state_path)
+                st["queens"]["alice:noreplay"]["cursors"]["repo:org/app"] = 0
+                queens.save_store(self.state_path, st)
+                deadline = time.monotonic() + 3.0
+                while calls["n"] < 2 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                time.sleep(0.15)
+            pushed_lines = [json.loads(ln) for ln in replay_out.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(pushed_lines), 1)
+            self.assertIn("once only", pushed_lines[0]["params"]["content"])
+        finally:
+            srv2.close()
 
     def test_init_queens_hooks_idempotent_and_preserves_symlinks_and_mode(self) -> None:
         fake_home = self.root / "fake-home"

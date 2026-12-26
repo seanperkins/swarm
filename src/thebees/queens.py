@@ -297,6 +297,7 @@ class Client:
         to: str = "",
         *,
         on_malformed: Callable[[str, int | None], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> Iterator[dict]:
         """Yield parsed JSON message dicts from the room's SSE stream until it closes."""
         params: dict[str, object] = {"after": after}
@@ -307,6 +308,17 @@ class Client:
             ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if ctype != "text/event-stream":
                 raise QueensError(1, f"unexpected content-type from hub stream: {field(ctype or 'missing')}")
+            poll_sock = None
+            if stop_event is not None:
+                raw_fp = getattr(resp, "fp", None)
+                raw_obj = getattr(raw_fp, "raw", None)
+                sock = getattr(raw_obj, "_sock", None)
+                if sock is not None and hasattr(sock, "settimeout"):
+                    try:
+                        sock.settimeout(0.25)
+                        poll_sock = sock
+                    except OSError:
+                        poll_sock = None
             buf: list[str] = []
             buf_bytes = 0
             event_id: int | None = None
@@ -317,9 +329,20 @@ class Client:
             read_chunk = getattr(resp, "read1", None)
 
             while True:
+                if stop_event is not None and stop_event.is_set():
+                    return
                 if time.monotonic() > deadline:
                     raise TimeoutError("SSE event deadline exceeded")
-                chunk = read_chunk(8192) if read_chunk is not None else resp.readline(MAX_SSE_LINE_BYTES + 1)
+                try:
+                    chunk = read_chunk(8192) if read_chunk is not None else resp.readline(MAX_SSE_LINE_BYTES + 1)
+                except TimeoutError:
+                    if poll_sock is not None and stop_event is not None:
+                        if stop_event.is_set():
+                            return
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("SSE event deadline exceeded")
+                        continue
+                    raise
                 if time.monotonic() > deadline:
                     raise TimeoutError("SSE event deadline exceeded")
                 if not chunk:
@@ -914,10 +937,12 @@ def _normalize_rooms(raw: object) -> list[str]:
     return out
 
 
-def _hub_room_last_ids(client: Client) -> dict[str, int] | None:
+def _hub_room_last_ids(client: Client, *, raise_transport: bool = False) -> dict[str, int] | None:
     try:
         data = client.call("GET", "/v1/rooms")
-    except QueensError:
+    except QueensError as exc:
+        if raise_transport and exc.code == 3:
+            raise
         return None
     if not isinstance(data, dict) or not isinstance(data.get("rooms"), list):
         return None
@@ -930,15 +955,21 @@ def _hub_room_last_ids(client: Client) -> dict[str, int] | None:
     return room_last
 
 
+def _reconcile_saved_cursor(saved: int, hub_last: int) -> tuple[int, bool]:
+    """Reset stale cursor to 0 when the hub restarted and its last_id dropped below `saved`."""
+    if saved > hub_last:
+        return 0, True
+    return saved, False
+
+
 def _seed_room_cursors(client: Client, rooms: list[str], existing: dict[str, int]) -> dict[str, int]:
     cursors = dict(existing)
     room_last = _hub_room_last_ids(client)
     for r in rooms:
         if r not in cursors:
             cursors[r] = room_last.get(r, 0) if room_last is not None else 0
-        elif room_last is not None and cursors[r] > room_last.get(r, 0):
-            # Hub restarted (in-memory IDs reset below saved cursor): clamp to hub's current last_id.
-            cursors[r] = room_last.get(r, 0)
+        elif room_last is not None:
+            cursors[r], _ = _reconcile_saved_cursor(cursors[r], room_last.get(r, 0))
     return cursors
 
 
@@ -1026,21 +1057,21 @@ def _drain_unread_rooms(
     to: str = "",
     exclude_from: str = "",
     fail_partial: bool = True,
+    total_budget: float | None = None,
 ) -> list[dict]:
     """Fetch unread messages across `rooms`, resetting stale post-restart cursors and claiming atomically."""
+    deadline = (time.monotonic() + total_budget) if total_budget is not None else None
     reset_from: dict[str, int] = {}
     effective_after: dict[str, int] = {}
     if explicit_after is None and any(cursors.get(r, 0) > 0 for r in rooms):
-        room_last = _hub_room_last_ids(client)
+        room_last = _hub_room_last_ids(client, raise_transport=True)
         if room_last is not None:
             for r in rooms:
                 saved = cursors.get(r, 0)
-                hub_last = room_last.get(r, 0)
-                if saved > hub_last:
-                    effective_after[r] = 0
+                eff, did_reset = _reconcile_saved_cursor(saved, room_last.get(r, 0))
+                effective_after[r] = eff
+                if did_reset:
                     reset_from[r] = saved
-                else:
-                    effective_after[r] = saved
         else:
             for r in rooms:
                 effective_after[r] = cursors.get(r, 0)
@@ -1052,23 +1083,39 @@ def _drain_unread_rooms(
     cursor_updates: dict[str, int] = {}
     first_err: QueensError | None = None
     succeeded = 0
+    orig_timeout = getattr(client, "timeout", DEFAULT_TIMEOUT)
 
-    for room in rooms:
-        after = effective_after[room]
-        try:
-            msgs, max_id = _fetch_room_messages(
-                client, room, after=after, limit=limit, to=to, exclude_from=exclude_from,
-            )
-        except QueensError as exc:
-            if first_err is None:
-                first_err = exc
-            if not fail_partial and len(rooms) == 1:
-                raise
-            continue
-        succeeded += 1
-        fetched_by_room[room] = msgs
-        if queen_id and (room in reset_from or max_id > cursors.get(room, 0)):
-            cursor_updates[room] = max_id
+    try:
+        for room in rooms:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.02:
+                    if succeeded == 0 and first_err is None:
+                        raise QueensError(3, f"cannot reach hub {client.url}: deadline exceeded", transient=True)
+                    break
+                if hasattr(client, "timeout"):
+                    client.timeout = min(orig_timeout, remaining)
+            after = effective_after[room]
+            try:
+                msgs, max_id = _fetch_room_messages(
+                    client, room, after=after, limit=limit, to=to, exclude_from=exclude_from,
+                )
+            except QueensError as exc:
+                if first_err is None:
+                    first_err = exc
+                if exc.code == 3:
+                    # Transport/timeout failure affects the whole hub; stop instead of burning N*timeout.
+                    break
+                if not fail_partial and len(rooms) == 1:
+                    raise
+                continue
+            succeeded += 1
+            fetched_by_room[room] = msgs
+            if queen_id and (room in reset_from or max_id > cursors.get(room, 0)):
+                cursor_updates[room] = max_id
+    finally:
+        if deadline is not None and hasattr(client, "timeout"):
+            client.timeout = orig_timeout
 
     if succeeded == 0 and first_err is not None:
         raise first_err
@@ -1492,6 +1539,9 @@ def _cmd_tail(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
     exclude_from = qid if (unread and qid) else ""
 
     if unread:
+        hook_budget = getattr(args, "timeout", None)
+        if hook_mode and hook_budget is None:
+            hook_budget = DEFAULT_HOOK_TIMEOUT
         all_messages = _drain_unread_rooms(
             client,
             paths,
@@ -1503,6 +1553,7 @@ def _cmd_tail(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
             to=to,
             exclude_from=exclude_from,
             fail_partial=True,
+            total_budget=hook_budget if hook_mode else None,
         )
     else:
         all_messages = []
@@ -1540,8 +1591,14 @@ def _stream_room_loop(
     once: bool,
     on_message: Callable[[str, dict], bool],
     stop_event: threading.Event | None = None,
-) -> None:
-    """Stream one room until `once` ends, `on_message` returns False, or `stop_event` is set."""
+    *,
+    reset_on_restart: bool = False,
+    on_cursor_reset: Callable[[str, int], None] | None = None,
+) -> int:
+    """Stream one room until `once` ends, `on_message` returns False, or `stop_event` is set.
+
+    Returns the highest observed message id so callers retrying on fatal errors do not replay.
+    """
 
     def advance(candidate: object) -> None:
         nonlocal after
@@ -1559,23 +1616,41 @@ def _stream_room_loop(
             malformed_no_id += 1
         sys.stderr.write(f"thebees queens watch: skipping malformed event: {field(reason)}\n")
 
+    attempt = 0
     while stop_event is None or not stop_event.is_set():
+        if reset_on_restart and after > 0 and attempt > 0:
+            room_last = _hub_room_last_ids(client)
+            if room_last is not None:
+                reconciled, did_reset = _reconcile_saved_cursor(after, room_last.get(room, 0))
+                if did_reset:
+                    old_after = after
+                    after = reconciled
+                    if on_cursor_reset is not None:
+                        on_cursor_reset(room, old_after)
+        attempt += 1
         start_after = after
         malformed_no_id = 0
         try:
-            for message in client.events(
-                room,
-                after=after,
-                to=to,
-                on_malformed=None if once else on_malformed,
-            ):
+            events_kwargs: dict[str, object] = {
+                "after": after,
+                "to": to,
+                "on_malformed": None if once else on_malformed,
+            }
+            if stop_event is not None:
+                events_kwargs["stop_event"] = stop_event
+            try:
+                stream_iter = client.events(room, **events_kwargs)
+            except TypeError:
+                events_kwargs.pop("stop_event", None)
+                stream_iter = client.events(room, **events_kwargs)
+            for message in stream_iter:
                 if stop_event is not None and stop_event.is_set():
-                    return
+                    return after
                 advance(message.get("id"))
                 if not on_message(room, message):
                     if stop_event is not None:
                         stop_event.set()
-                    return
+                    return after
         except urllib.error.HTTPError as exc:
             detail = _format_http_error(exc)
             if (exc.code < 500 and exc.code != 429) or once:
@@ -1584,7 +1659,7 @@ def _stream_room_loop(
         except BrokenPipeError:
             if stop_event is not None:
                 stop_event.set()
-            return
+            return after
         except MalformedEventError as exc:
             if once:
                 raise QueensError(1, str(exc)) from exc
@@ -1610,7 +1685,7 @@ def _stream_room_loop(
                 raise
             sys.stderr.write(f"thebees queens watch: {field(str(exc))}; reconnecting\n")
         if once:
-            return
+            return after
         if malformed_no_id > 0 and after == start_after:
             raise QueensError(
                 1,
@@ -1620,6 +1695,7 @@ def _stream_room_loop(
             time.sleep(2)
         else:
             stop_event.wait(2.0)
+    return after
 
 
 def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[Path]) -> int:
@@ -1647,15 +1723,36 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
 
     stop_event = threading.Event()
     emit_lock = threading.Lock()
+    initial_after: dict[str, int] = {}
+    reset_from: dict[str, int] = {}
+    if track_cursor and explicit_after is None and any(cursors.get(r, 0) > 0 for r in rooms):
+        room_last = _hub_room_last_ids(client)
+        for rm in rooms:
+            saved = cursors.get(rm, 0)
+            if room_last is not None:
+                eff, did_reset = _reconcile_saved_cursor(saved, room_last.get(rm, 0))
+                initial_after[rm] = eff
+                if did_reset:
+                    reset_from[rm] = saved
+            else:
+                initial_after[rm] = saved
+    else:
+        for rm in rooms:
+            initial_after[rm] = explicit_after if explicit_after is not None else (cursors.get(rm, 0) if track_cursor else 0)
+
+    def on_cursor_reset(rm: str, old_cursor: int) -> None:
+        if track_cursor and qid:
+            reset_from[rm] = old_cursor
 
     def handle_message(room: str, message: dict) -> bool:
         with emit_lock:
             if stop_event.is_set():
                 return False
             mid = _int_id(message.get("id"))
+            pending_reset = {room: reset_from.pop(room)} if room in reset_from else None
             if exclude_from and message.get("from") == exclude_from:
                 if track_cursor and qid and mid is not None:
-                    _advance_cursors(paths, qid, {room: mid})
+                    _advance_cursors(paths, qid, {room: mid}, reset_from=pending_reset)
                 return True
             try:
                 if as_json:
@@ -1666,7 +1763,7 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
                 stop_event.set()
                 return False
             if track_cursor and qid and mid is not None:
-                _advance_cursors(paths, qid, {room: mid})
+                _advance_cursors(paths, qid, {room: mid}, reset_from=pending_reset)
             if notify:
                 sender = field(message.get("from", "peer"))
                 body = field(message.get("body", ""))
@@ -1676,8 +1773,17 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
     try:
         if len(rooms) == 1:
             room = rooms[0]
-            after = explicit_after if explicit_after is not None else (cursors.get(room, 0) if track_cursor else 0)
-            _stream_room_loop(client, room, after, to, once, handle_message, None)
+            _stream_room_loop(
+                client,
+                room,
+                initial_after[room],
+                to,
+                once,
+                handle_message,
+                None,
+                reset_on_restart=track_cursor and explicit_after is None,
+                on_cursor_reset=on_cursor_reset,
+            )
             return 0
 
         err_q: queue.Queue[BaseException | None] = queue.Queue()
@@ -1685,7 +1791,17 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
 
         def run_room(rm: str, start_id: int) -> None:
             try:
-                _stream_room_loop(client, rm, start_id, to, once, handle_message, stop_event)
+                _stream_room_loop(
+                    client,
+                    rm,
+                    start_id,
+                    to,
+                    once,
+                    handle_message,
+                    stop_event,
+                    reset_on_restart=track_cursor and explicit_after is None,
+                    on_cursor_reset=on_cursor_reset,
+                )
             except BaseException as exc:  # noqa: BLE001
                 err_q.put(exc)
                 stop_event.set()
@@ -1693,8 +1809,7 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
                 err_q.put(None)
 
         for rm in rooms:
-            start_id = explicit_after if explicit_after is not None else (cursors.get(rm, 0) if track_cursor else 0)
-            t = threading.Thread(target=run_room, args=(rm, start_id), daemon=True)
+            t = threading.Thread(target=run_room, args=(rm, initial_after[rm]), daemon=True)
             t.start()
             threads.append(t)
 

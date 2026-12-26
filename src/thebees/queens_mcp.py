@@ -173,7 +173,7 @@ class QueensMCPServer:
     def _stop_streams(self) -> None:
         self._stream_stop.set()
         for t in self._stream_threads:
-            t.join(timeout=0.5)
+            t.join(timeout=1.5)
         self._stream_threads.clear()
         self._stream_stop = threading.Event()
         self._active_key = None
@@ -207,33 +207,48 @@ class QueensMCPServer:
             room_last = queens._hub_room_last_ids(client)
             stop_ev = self._stream_stop
             self._active_key = desired
+            room_cursors: dict[str, int] = {}
+            reset_from: dict[str, int] = {}
+
+            def on_reset(rm: str, old_cursor: int) -> None:
+                room_cursors[rm] = 0
+                reset_from[rm] = old_cursor
 
             def on_msg(rm: str, msg: dict[str, Any]) -> bool:
                 if stop_ev.is_set() or self._stop.is_set():
                     return False
                 mid = queens._int_id(msg.get("id"))
+                pending_reset = {rm: reset_from.pop(rm)} if rm in reset_from else None
                 if msg.get("from") == qid:
                     if mid is not None:
+                        room_cursors[rm] = max(room_cursors.get(rm, 0), mid)
                         try:
-                            queens._advance_cursors(paths, qid, {rm: mid})
+                            queens._advance_cursors(paths, qid, {rm: mid}, reset_from=pending_reset)
                         except queens.QueensError:
                             pass
                     return True
                 if not self._push_channel_message(rm, msg):
                     return False
                 if mid is not None:
+                    room_cursors[rm] = max(room_cursors.get(rm, 0), mid)
                     try:
-                        queens._advance_cursors(paths, qid, {rm: mid})
+                        queens._advance_cursors(paths, qid, {rm: mid}, reset_from=pending_reset)
                     except queens.QueensError:
                         pass
                 return True
 
             for rm in rooms:
                 saved = cursors.get(rm, 0)
-                start_id = 0 if (room_last is not None and saved > room_last.get(rm, 0)) else saved
+                if room_last is not None:
+                    start_id, did_reset = queens._reconcile_saved_cursor(saved, room_last.get(rm, 0))
+                    if did_reset:
+                        reset_from[rm] = saved
+                else:
+                    start_id = saved
+                room_cursors[rm] = start_id
                 t = threading.Thread(
                     target=self._run_room_watcher,
-                    args=(client, rm, start_id, qid, on_msg, stop_ev),
+                    args=(client, rm, room_cursors, qid, on_msg, on_reset, stop_ev),
                     daemon=True,
                 )
                 t.start()
@@ -243,15 +258,28 @@ class QueensMCPServer:
         self,
         client: queens.Client,
         room: str,
-        after: int,
+        room_cursors: dict[str, int],
         to: str,
         on_msg,
+        on_reset,
         stop_ev: threading.Event,
     ) -> None:
         backoff = 1.0
         while not stop_ev.is_set() and not self._stop.is_set():
+            cur_after = room_cursors.get(room, 0)
             try:
-                queens._stream_room_loop(client, room, after, to, False, on_msg, stop_ev)
+                final_after = queens._stream_room_loop(
+                    client,
+                    room,
+                    cur_after,
+                    to,
+                    False,
+                    on_msg,
+                    stop_ev,
+                    reset_on_restart=True,
+                    on_cursor_reset=on_reset,
+                )
+                room_cursors[room] = max(room_cursors.get(room, 0), final_after)
                 break
             except queens.QueensError:
                 if stop_ev.wait(backoff):
