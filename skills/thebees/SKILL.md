@@ -67,6 +67,7 @@ thebees panel-check --plan <path> --workspace <repo> --json
 # 2. Open room and join as coordinator
 R=thebees-<slug>
 thebees --room "$R" title "<short title>"
+thebees --room "$R" goal "<short goal headline>" --subtitle "<one-line summary>"
 thebees --room "$R" join --as coordinator --role coordinator --harness <harness> --model <model> --workspace "$PWD"
 thebees --room "$R" state --as coordinator working --doing "Phase 0: plan debate"
 
@@ -99,6 +100,7 @@ thebees --room "$R" verdicts --sha plan-<hash>   # exit 0 = unanimous PASS, 1 = 
 ```bash
 R=thebees-<slug>
 thebees --room "$R" title "<short title>"
+thebees --room "$R" goal "<short goal headline>" --subtitle "<one-line summary>"
 thebees --room "$R" join --as coordinator --role coordinator --harness <harness> --model <model> --workspace "$PWD"
 thebees --room "$R" state --as coordinator working --doing "Phase 1: briefing and spawning workers"
 ```
@@ -181,7 +183,9 @@ signals + size (with a default `--min-lenses 2` floor on code diffs):
 
 2. **Launch the cold cross-vendor gauntlet in one command (`thebees panel spawn`)** — creates an immutable per-SHA detached
    worktree under the room state dir, persists `panel_state:<track>` (roll-safe fail-closed expected-lens quorum),
-   generates injection-safe briefs with exact `file:line` signal/mutant hotspots, and spawns across distinct vendors:
+   generates injection-safe briefs with exact `file:line` signal/mutant hotspots, and spawns blinded (`--blind`) verifiers
+   across distinct vendors (withholding room chatter and blocking `tail`/`history`/`search`/`thread`/`watch`/`logs`/`board`/`view` so verifiers
+   judge strictly from the diff, code, and executable probes):
 
 ```bash
 thebees panel spawn --room "$R" --workspace ../repo-worktrees/auth-db --base main --track "Sessions schema" \
@@ -232,8 +236,8 @@ for room archives (or run `thebees panel clean --room "$R"` after stopping verif
 
 ## Phase 4: Mark Verified, Deliver & Retire
 
-1. **Record verification on the board:** Mark each verified worker's track (`thebees view hive --room "$R"` counts marked
-   writers per track, excluding read-only verifiers):
+1. **Record verification on the board:** Mark each verified worker's track (the board's `Overview` progress bars and
+   `thebees view hive --room "$R"` both count marked writers per track, excluding read-only verifiers):
 
 ```bash
 thebees --room "$R" verify auth-db
@@ -487,3 +491,7 @@ Follow this trust ladder when attaching background docs, skills, or custom lense
 ### Cross-Engineer Coordination (`thebees queens`)
 
 When working on a shared repository, branch, or environment alongside other engineers' coordinators, load the `thebees-queens` skill (`skills/queens/SKILL.md`) and use `thebees queens` (`who`, `join`, `status`, `send`, `tail`, `watch`, `leave`). Keep local worker and verifier chatter in Redis rooms; post only coordinator summaries, resource claims, SHAs, and blockers to the Queens hub.
+
+### Autonomous Hillclimbing (`thebees climb`)
+
+For iterative single-metric optimization behind a hard correctness gate (improving `tok/s` or latency in `mlx-serve`/`sushi`/Metal/Zig/CUDA kernels, or calibrating quantization specs like `kld-calib`/`sashimi`), load the `thebees-climb` skill (`skills/climb/SKILL.md`) and use `thebees climb` (`init`, `run`, `submit`, `eval`, `status`, `stop`, `gc`). It runs Redis-free with artifact-only amnesia across legs, a FIFO eval queue, confirmation runs, jitter-anchored simplicity tie-breaks, and a fail-closed `zero_tools=True` Claude referee/stretch controller.

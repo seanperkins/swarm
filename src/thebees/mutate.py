@@ -450,7 +450,7 @@ def _stage_file(root_fd: int, rel: str, dest: str, budget: int) -> int | None:
             return None
         raise MutateError(f"cannot read a listed workspace file: {exc.strerror}") from exc
     info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         os.close(fd)
         return None
     copied = 0

@@ -2,7 +2,9 @@
 import json
 import os
 import shutil
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -18,8 +20,8 @@ HARNESSES = ("claude", "codex", "omp", "agy")
 STARTER_MODELS = {
     "claude": [
         {"model": "claude-haiku-5-5", "index": 30, "effort": "medium"},
-        {"model": "claude-sonnet-5-5", "index": 52, "effort": "high"},
-        {"model": "claude-opus-5-5", "index": 56, "effort": "medium"},
+        {"model": "claude-sonnet-5-6", "index": 54, "effort": "medium"},
+        {"model": "claude-opus-5-6", "index": 60, "effort": "medium"},
     ],
     "codex": [
         {"model": "gpt-*-terra", "index": 38, "effort": "medium"},
@@ -38,7 +40,7 @@ STARTER_ROLES = {
     "verifier": {"min": 56, "max": 62, "writes": False},
     "verifier-lite": {"min": 48, "max": 55, "writes": False},
 }
-SKILL_LINKS = {"thebees": "thebees", "rooms": "thebees-rooms", "headroom": "thebees-headroom", "queens": "thebees-queens"}
+SKILL_LINKS = {"thebees": "thebees", "rooms": "thebees-rooms", "headroom": "thebees-headroom", "queens": "thebees-queens", "climb": "thebees-climb"}
 SKILL_HOMES = {".claude": "claude", ".gemini": "agy"}
 
 
@@ -165,7 +167,7 @@ def skill_directories(detected):
     return wanted or [home / ".claude" / "skills"]
 
 
-def link_skill(source, link, force):
+def _link_path(source, link, force, *, is_dir=True):
     """Point `link` at `source` and say what happened. Real files and directories are never removed."""
     existed = link.is_symlink()
     if existed and link.resolve() == source.resolve():
@@ -177,8 +179,12 @@ def link_skill(source, link, force):
     link.parent.mkdir(parents=True, exist_ok=True)
     if existed:
         link.unlink()
-    link.symlink_to(source, target_is_directory=True)
+    link.symlink_to(source, target_is_directory=is_dir)
     return "replaced" if existed else "linked"
+
+
+def link_skill(source, link, force):
+    return _link_path(source, link, force, is_dir=True)
 
 
 def link_skills(root, detected, force):
@@ -191,6 +197,128 @@ def link_skills(root, detected, force):
             except OSError as exc:
                 status = f"failed: {exc.strerror}"
             results.append({"link": str(link), "source": str(source), "status": status})
+    return results
+
+
+# ---- Queens auto-notification hooks & OMP extension ------------------------
+
+CLAUDE_QUEENS_HOOKS = {
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "thebees queens tail --hook claude-context --event UserPromptSubmit"}]}],
+    "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "thebees queens tail --hook claude-context --event PostToolUse"}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "thebees queens tail --hook claude-stop"}]}],
+}
+AGY_QUEENS_HOOK = {
+    "PreInvocation": [{"type": "command", "command": "thebees queens tail --hook agy", "timeout": 3}],
+    "Stop": [{"type": "command", "command": "thebees queens tail --hook agy-stop", "timeout": 3}],
+}
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    target = path.resolve() if path.is_symlink() else path
+    mode: int | None = None
+    if target.exists():
+        mode = stat.S_IMODE(target.stat().st_mode)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+            handle.write("\n")
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _has_command(entries: object, command: str) -> bool:
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        for sub in entry.get("hooks", []) if isinstance(entry.get("hooks"), list) else []:
+            if isinstance(sub, dict) and sub.get("command") == command:
+                return True
+    return False
+
+
+def _install_claude_queens_hooks(home: Path) -> dict:
+    path = home / ".claude" / "settings.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"target": str(path), "harness": "claude", "status": f"failed: {exc}"}
+    if not isinstance(data, dict):
+        return {"target": str(path), "harness": "claude", "status": "failed: expected JSON object"}
+    hooks = data.get("hooks")
+    if hooks is None:
+        hooks = {}
+        data["hooks"] = hooks
+    if not isinstance(hooks, dict):
+        return {"target": str(path), "harness": "claude", "status": "failed: hooks must be a JSON object"}
+    changed = False
+    for event, specs in CLAUDE_QUEENS_HOOKS.items():
+        current = hooks.get(event)
+        if current is None:
+            current = []
+            hooks[event] = current
+        if not isinstance(current, list):
+            return {"target": str(path), "harness": "claude", "status": f"failed: hooks.{event} must be a list"}
+        cmd = specs[0]["hooks"][0]["command"]
+        if not _has_command(current, cmd):
+            current.append(specs[0])
+            changed = True
+    if not changed:
+        return {"target": str(path), "harness": "claude", "status": "already installed"}
+    try:
+        _atomic_write_json(path, data)
+    except OSError as exc:
+        return {"target": str(path), "harness": "claude", "status": f"failed: {exc.strerror or exc}"}
+    return {"target": str(path), "harness": "claude", "status": "installed"}
+
+
+def _install_agy_queens_hooks(home: Path, force: bool) -> dict:
+    path = home / ".gemini" / "config" / "hooks.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"target": str(path), "harness": "agy", "status": f"failed: {exc}"}
+    if not isinstance(data, dict):
+        return {"target": str(path), "harness": "agy", "status": "failed: expected JSON object"}
+    existing = data.get("thebees-queens")
+    if existing == AGY_QUEENS_HOOK:
+        return {"target": str(path), "harness": "agy", "status": "already installed"}
+    if existing is not None and not force:
+        return {"target": str(path), "harness": "agy", "status": "skipped: already defined (--force replaces it)"}
+    data["thebees-queens"] = AGY_QUEENS_HOOK
+    try:
+        _atomic_write_json(path, data)
+    except OSError as exc:
+        return {"target": str(path), "harness": "agy", "status": f"failed: {exc.strerror or exc}"}
+    return {"target": str(path), "harness": "agy", "status": "replaced" if existing is not None else "installed"}
+
+
+def install_queens_hooks(detected, force: bool = False) -> list[dict]:
+    home = Path(os.environ.get("THEBEES_HOME") or os.path.expanduser("~"))
+    results: list[dict] = []
+    if "claude" in detected or (home / ".claude").is_dir():
+        results.append(_install_claude_queens_hooks(home))
+    if "agy" in detected or (home / ".gemini").is_dir():
+        results.append(_install_agy_queens_hooks(home, force))
+    if "omp" in detected or (home / ".omp").is_dir():
+        src = Path(__file__).resolve().parent / "integrations" / "thebees-queens.ts"
+        dst = home / ".omp" / "agent" / "extensions" / "thebees-queens.ts"
+        if not src.is_file():
+            results.append({"target": str(dst), "harness": "omp", "status": "failed: bundled extension missing"})
+        else:
+            try:
+                status = _link_path(src, dst, force, is_dir=False)
+            except OSError as exc:
+                status = f"failed: {exc.strerror or exc}"
+            results.append({"target": str(dst), "harness": "omp", "status": status})
     return results
 
 
@@ -209,6 +337,8 @@ def print_summary(report):
     print(f"redis:   {redis_line}  [{redis_info['url']}]")
     for skill in report["skills"]:
         print(f"skill:   {skill['link']}  {skill['status']}")
+    for hook in report.get("queens_hooks", []):
+        print(f"queens:  {hook['target']}  {hook['status']} ({hook['harness']})")
     for note in report["notes"]:
         print(f"note:    {note}")
     if line := swarm_alias.report_line(report.get("swarm_alias")):
@@ -237,7 +367,8 @@ def run_init(args):
     notes = []
     if not args.codex_rule and "codex" in detected and codex_rule.status(None) == codex_rule.MISSING:
         notes.append(f"Codex rule {codex_rule.MISSING}")
-    if keep_config and not args.codex_rule and not args.link_skills:
+    want_queens_hooks = bool(getattr(args, "queens_hooks", False))
+    if keep_config and not args.codex_rule and not args.link_skills and not want_queens_hooks:
         message = f"{existing} already exists; pass --force to write a new config"
         if notes:
             message += f"\nnote:    {notes[0]}"
@@ -248,7 +379,7 @@ def run_init(args):
             rule_info["codex_rule"] = codex_rule.install()
         except (OSError, ValueError, RuntimeError) as exc:
             return refuse(f"cannot update {codex_rule.rules_path()}: {exc}", alias, as_json)
-        if keep_config and not args.link_skills:
+        if keep_config and not args.link_skills and not want_queens_hooks:
             if args.json:
                 print(json.dumps({"config": existing, "swarm_alias": alias, **rule_info}, indent=2))
             else:
@@ -288,6 +419,7 @@ def run_init(args):
         else:
             missing_skills = True
             notes.append("this install has no bundled skills; clone the repo and re-run from the checkout")
+    queens_hooks = install_queens_hooks(detected, args.force) if want_queens_hooks else []
     report = {
         "config": path,
         "detected": detected,
@@ -295,6 +427,7 @@ def run_init(args):
         "skills": skills,
         "notes": notes,
         "swarm_alias": alias,
+        **({"queens_hooks": queens_hooks} if want_queens_hooks else {}),
         **config_info,
         **rule_info,
     }
@@ -302,4 +435,5 @@ def run_init(args):
         print(json.dumps(report, indent=2))
     else:
         print_summary(report)
-    return 1 if missing_skills or any(s["status"].startswith("failed") for s in skills) else 0
+    failed_hooks = any(h["status"].startswith("failed") for h in queens_hooks)
+    return 1 if missing_skills or failed_hooks or any(s["status"].startswith("failed") for s in skills) else 0

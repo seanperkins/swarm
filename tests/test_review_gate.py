@@ -18,9 +18,14 @@ class ReviewGateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self.state_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.state_dir.cleanup)
         self.env = mock.patch.dict(
             os.environ,
-            {"REVIEW_GATE_MARKER_DIR": self.tmp.name},
+            {
+                "REVIEW_GATE_MARKER_DIR": self.tmp.name,
+                "THEBEES_STATE_DIR": self.state_dir.name,
+            },
             clear=False,
         )
         self.env.start()
@@ -33,10 +38,30 @@ class ReviewGateTests(unittest.TestCase):
         self.assertIsNotNone(path)
         assert path is not None
         self.assertTrue(os.path.isfile(path))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         with open(path, encoding="utf-8") as handle:
             content = handle.read()
         self.assertIn("thebees panel room=demo", content)
         self.assertIn(SHA_A, content)
+        self.assertIn(" hmac=", content)
+        self.assertTrue(review_gate.verify_marker(SHA_A))
+        self.assertFalse(review_gate.verify_marker(SHA_B))
+
+        key_path = os.path.join(self.state_dir.name, review_gate.KEY_FILENAME)
+        self.assertEqual(os.stat(key_path).st_mode & 0o777, 0o600)
+
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(f"thebees forged sha={SHA_A} at=2026-01-01T00:00:00Z hmac={'0' * 64}\n")
+        self.assertFalse(review_gate.verify_marker(SHA_A))
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(f"thebees unsigned sha={SHA_A}\n")
+        self.assertFalse(review_gate.verify_marker(SHA_A))
+
+        symlink_dir = os.path.join(self.state_dir.name, "link-markers")
+        os.symlink(self.tmp.name, symlink_dir)
+        with mock.patch.dict(os.environ, {"REVIEW_GATE_MARKER_DIR": symlink_dir}):
+            self.assertIsNone(review_gate.write_marker(SHA_B, f"panel sha={SHA_B}"))
+            self.assertFalse(review_gate.verify_marker(SHA_B))
 
         self.assertIsNone(review_gate.write_marker("deadbeef", "panel"))
         self.assertIsNone(review_gate.write_marker("plan-1234567890ab", "panel"))
@@ -84,6 +109,9 @@ class ReviewGateTests(unittest.TestCase):
         self.assertFalse(review_gate.output_passes_gate(f"REVIEW-GATE: PASS {SHA_A}\n  REVIEW-GATE: BLOCK\n", SHA_A))
         self.assertFalse(review_gate.output_passes_gate(f"**REVIEW-GATE: BLOCK**\nREVIEW-GATE: PASS {SHA_A}\n", SHA_A))
         self.assertFalse(review_gate.output_passes_gate(f"> review-gate: block\nREVIEW-GATE: PASS {SHA_A}\n", SHA_A))
+        self.assertFalse(review_gate.output_passes_gate(f"REVIEW-GATE:\nBLOCK\nREVIEW-GATE: PASS {SHA_A}\n", SHA_A))
+        self.assertFalse(review_gate.output_passes_gate(f"REVIEW GATE: BLOCK\nREVIEW-GATE: PASS {SHA_A}\n", SHA_A))
+        self.assertFalse(review_gate.output_passes_gate(f"REVIEW\nGATE:\nBLOCK\nREVIEW-GATE: PASS {SHA_A}\n", SHA_A))
         self.assertFalse(review_gate.output_passes_gate(f"REVIEW-GATE: PASS {SHA_A}\nP0: crash at x.py:1\n", SHA_A))
         self.assertFalse(review_gate.output_passes_gate(f"```\nREVIEW-GATE: PASS {SHA_A}\n```\nfound P0\n", SHA_A))
         self.assertFalse(review_gate.output_passes_gate(f"REVIEW-GATE: PASS\n{SHA_A}\n", SHA_A))

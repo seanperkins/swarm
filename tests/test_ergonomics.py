@@ -482,7 +482,7 @@ class InitE2E(CliE2E):
     def test_every_detected_writer_can_fill_the_worker_deep_and_verifier_bands(self):
         self.write_codex_catalog()
         cases = {
-            ("claude",): ("claude", "claude", "claude", "claude-opus-5-5"),
+            ("claude",): ("claude", "claude", "claude", "claude-opus-5-6"),
             ("codex",): ("codex", "codex", "codex", "gpt-*-astra"),
             ("claude", "codex", "agy"): ("codex", "codex", "codex", "gpt-*-astra"),
         }
@@ -499,7 +499,7 @@ class InitE2E(CliE2E):
 
     def test_a_lone_claude_codex_or_agy_can_fill_verifier_lite(self):
         self.write_codex_catalog()
-        for binary, model in (("claude", "claude-sonnet-5-5"), ("codex", "gpt-*-sol"), ("agy", "gemini-helium-high")):
+        for binary, model in (("claude", "claude-sonnet-5-6"), ("codex", "gpt-*-sol"), ("agy", "gemini-helium-high")):
             with self.subTest(binary=binary):
                 shutil.rmtree(self.bin)
                 os.makedirs(self.bin)
@@ -511,7 +511,7 @@ class InitE2E(CliE2E):
         self.write_codex_catalog()
         self.install("claude", "codex", "agy")
         self.init()
-        self.assertIn(self.starter_pick("verifier-lite")["model"], ("gpt-*-sol", "claude-sonnet-5-5", "gemini-helium-high"))
+        self.assertIn(self.starter_pick("verifier-lite")["model"], ("gpt-*-sol", "claude-sonnet-5-6", "gemini-helium-high"))
 
     def test_a_lone_agy_fills_the_verifier_band_with_neon(self):
         self.install("agy")
@@ -539,7 +539,7 @@ class InitE2E(CliE2E):
             "verifier-lite": {"min": 48, "max": 55, "writes": False},
         })
         efforts = {m["model"]: m.get("effort") for m in cfg["models"]}
-        self.assertEqual(efforts["claude-sonnet-5-5"], "high")
+        self.assertEqual(efforts["claude-sonnet-5-6"], "medium")
         self.assertEqual(efforts["gpt-*-sol"], "medium")
         self.assertNotIn("claude-fable-5-2", efforts)
         self.assertFalse({"xhigh", "max"} & set(efforts.values()))
@@ -726,13 +726,13 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         self.assertFalse(os.path.exists(primary))
         self.assertEqual(self.read(legacy), "mine: true\n")
         self.assert_linked(".claude")
-        self.assertEqual([s["status"] for s in report["skills"]], ["linked", "linked", "linked", "linked"])
+        self.assertEqual([s["status"] for s in report["skills"]], ["linked", "linked", "linked", "linked", "linked"])
 
     def skill_link(self, harness, name, home=None):
         return os.path.join(home or self.home, harness, "skills", name)
 
     def assert_linked(self, harness, home=None):
-        for name, source in (("thebees", "thebees"), ("thebees-rooms", "rooms"), ("thebees-headroom", "headroom"), ("thebees-queens", "queens")):
+        for name, source in (("thebees", "thebees"), ("thebees-rooms", "rooms"), ("thebees-headroom", "headroom"), ("thebees-queens", "queens"), ("thebees-climb", "climb")):
             link = self.skill_link(harness, name, home)
             self.assertTrue(os.path.islink(link), link)
             self.assertEqual(os.path.realpath(link), os.path.realpath(os.path.join(ROOT, "skills", source)))
@@ -741,7 +741,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         report = self.report("--link-skills")
         self.assert_linked(".claude")
         self.assertFalse(os.path.exists(os.path.join(self.home, ".gemini")))
-        self.assertEqual([s["status"] for s in report["skills"]], ["linked", "linked", "linked", "linked"])
+        self.assertEqual([s["status"] for s in report["skills"]], ["linked", "linked", "linked", "linked", "linked"])
 
     def test_link_skills_covers_each_harness_present_and_is_repeatable(self):
         os.makedirs(os.path.join(self.home, ".gemini"))
@@ -757,7 +757,7 @@ sys.exit(cli.main(["init", "--codex-rule", "--json"]))
         self.write(keep, "hand written\n")
         report = self.report("--link-skills", "--force")
         self.assertEqual(self.read(keep), "hand written\n")
-        self.assertEqual([s["status"] for s in report["skills"]], ["skipped: not a symlink", "linked", "linked", "linked"])
+        self.assertEqual([s["status"] for s in report["skills"]], ["skipped: not a symlink", "linked", "linked", "linked", "linked"])
 
     def test_link_skills_replaces_a_foreign_symlink_only_with_force(self):
         other = os.path.join(self.tmp, "other-skill")

@@ -44,4 +44,4 @@ thebees = "thebees.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-thebees = ["prompts/*.md", "prompts/lenses/*.md"]
+thebees = ["prompts/*.md", "prompts/lenses/*.md", "integrations/*.ts"]

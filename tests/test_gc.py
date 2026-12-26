@@ -734,6 +734,27 @@ class ThebeesGcTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(os.path.isdir(quar_dir), "quarantine dir must protect room from gc --logs")
 
+        # 4b. Unexpired .pruning-quarantine entry protects room; expired entry is purged and room deleted.
+        q_room_live = os.path.join(self.state, "room-q-live")
+        q_live_entry = os.path.join(q_room_live, panel_cmd.QUARANTINE_DIRNAME, f"{int(time.time())}-live")
+        os.makedirs(q_live_entry, exist_ok=True)
+        _age_path(q_live_entry, 20 * 86400)
+        _age_path(os.path.dirname(q_live_entry), 20 * 86400)
+        _age_path(q_room_live, 20 * 86400)
+        q_room_exp = os.path.join(self.state, "room-q-exp")
+        q_exp_entry = os.path.join(
+            q_room_exp, panel_cmd.QUARANTINE_DIRNAME,
+            f"{int(time.time()) - panel_cmd.QUARANTINE_TTL_SECS - 60}-old",
+        )
+        os.makedirs(q_exp_entry, exist_ok=True)
+        _age_path(q_exp_entry, 20 * 86400)
+        _age_path(os.path.dirname(q_exp_entry), 20 * 86400)
+        _age_path(q_room_exp, 20 * 86400)
+        code, _, _, err = self.run_gc("--logs", "--max-age", "0")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isdir(q_live_entry), "unexpired quarantine entry must protect room from gc --logs")
+        self.assertFalse(os.path.lexists(q_room_exp), "expired-only quarantine room must be deleted by gc --logs")
+
         # 5. Uppercase head_sha protects lowercase sha_wts key, and list-valued sha_wts fails closed.
         upper_wt = os.path.join(self.state, "room-upper", f"{panel_cmd.WORKTREE_PREFIX}t1-{self.head[:12]}")
         os.makedirs(os.path.dirname(upper_wt), exist_ok=True)

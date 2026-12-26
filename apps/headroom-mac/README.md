@@ -101,7 +101,7 @@ If [`search-sessions`](https://github.com/STRML/search-sessions) is in `~/.cargo
 
 | Behavior | Detail |
 |---|---|
-| Default view | Picks the top 6 models by step count and orders them fastest-first so low-sample outliers do not crowd out your daily drivers. |
+| Default view | Picks the top 6 models by recency-weighted daily pace (2-day half-life over each model's span since first seen), reserves one slot for the top newly appeared model (first seen within 3 days, `≥ 50` steps), and orders them fastest-first so brand-new models show up on day 1 without letting tiny probes crowd out daily drivers. |
 | Expand & drill-down | Click `All N ▾` to see every model sorted by `Speed`, `Steps`, `Model`, or `TTFT`. Click any row for its last 7 active days (`R²` / `exact`, E2E ≥2k, TTFT, steps) and context-length TTFT buckets. |
 | Refresh cadence | Paints cached telemetry via `search-sessions speed --no-sync --json` (~100 ms), then runs an incremental scan in the background on a 5-minute TTL (or on `⌘R`) without blocking quota reads. |
 

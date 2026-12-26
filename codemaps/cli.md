@@ -1,6 +1,6 @@
 # CLI: thebees command
 
-> Generated: 2026-12-15 | Base commit: 1140310 | Token-lean codemap
+> Generated: 2026-12-26 | Base commit: 5f54f5e | Token-lean codemap
 
 Entry: `thebees = thebees.cli:main` (`pyproject.toml`), `python -m thebees` (`src/thebees/__main__.py`).
 
@@ -20,17 +20,18 @@ Entry: `thebees = thebees.cli:main` (`pyproject.toml`), `python -m thebees` (`sr
 | Group | Verbs | Handler / Module |
 |---|---|---|
 | Messaging | `send`, `done`, `stop`, `poll`, `wait`, `tail`, `history`, `watch`, `thread`, `search`, `notes`, `inbox`, `prune` | `cli.py::cmd_*` |
-| Membership | `join`, `agents`, `roster`, `state`, `title`, `ultra`, `verify`, `verdicts`, `usage` | `cli.py::cmd_*` + `session_model.py::sync_caller_session` |
+| Membership | `join`, `agents`, `roster`, `state`, `title`, `goal`, `ultra`, `verify`, `verdicts`, `usage` | `cli.py::cmd_*` + `session_model.py::sync_caller_session` |
 | Rooms & logs | `rooms`, `room` (`roll`), `archive`, `unarchive`, `clear`, `logs`/`log`, `stats` | `cli.py::cmd_*` + `wakeups.py::count_room` |
 | Spawning & lifecycle | `spawn`, `restart`, `worker` | `spawn.py::run_spawn`, `spawn.py::run_restart`, `worker.py::run_worker` |
 | Review, panels, run & mutator | `panel-check`, `panel`, `lenses`, `verdicts`, `run`, `mutate` | `panel.py::cmd_panel_check`, `panel_cmd.py::cmd_panel`, `lenses.py::cmd_lenses`, `cli.py::cmd_verdicts`, `review_gate.py::mark_from_verdicts`, `run_cmd.py::cmd_run`, `mutate.py::cmd_mutate` |
-| Coordinator mesh | `queens` (`join`/`status`/`who`/`rooms`/`send`/`tail`/`watch`/`leave`/`board`/`serve`) | `queens.py::cmd_queens`, `queens_discord.py::DiscordClient`, `queens_board.py::run_queens_board`, `queens_hub.py::run_server` |
+| Isolated hillclimb | `climb` (`init`/`run`/`submit`/`eval`/`status`/`stop`/`gc`) | `climb_cmd.py::dispatch`, `climb.py`, `staging.py` |
+| Coordinator mesh | `queens` (`join`/`status`/`who`/`rooms`/`send`/`tail`/`watch`/`mcp`/`leave`/`board`/`serve`) | `queens.py::cmd_queens`, `queens_mcp.py::QueensMCPServer`, `queens_discord.py::DiscordClient`, `queens_board.py::run_queens_board`, `queens_hub.py::run_server` (`QUEENS_DB_PATH` SQLite), `integrations/thebees-queens.ts` |
 | Quotas & seats | `headroom` (`refresh`/`tee`/`detect`, `--pick`/`--scores`/`--cloud-only`/`--refresh`), `local`, `rates`, `ratings`, `unblock` | `headroom.py::run`, `local.py::cmd_local`, `cli.py::cmd_rates`, `ratings_fetch.py::run`, `cli.py::cmd_unblock` |
 | TUI & setup | `board`, `view`, `doctor`, `gc`, `init`, `selfupdate`/`self-update` | `board.py::run_board`, `cli.py::cmd_doctor`, `gc.py::run_gc`, `setup.py::run_init`, `selfupdate.py::run` |
 
 ## Direct-Dispatch Commands (bypass `DISPATCH`)
 
-Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lenses`, `panel-check`, `panel`, `queens`, `mutate`, `rates`, `doctor`, `gc`, `unblock`, `logs`/`log`, `init`, `selfupdate`, `headroom`, `run`, `spawn`, `restart`, `worker`, `board`, `view`. `spawn.py::refuse_if_worker` blocks `spawn`/`restart`/`panel` (except `panel check`)/`queens` write actions (`join`/`status`/`send`/`leave`/`serve`)/`mutate`/`gc`/`stop`/`done` with exit `2` when `THEBEES_AGENT` is set.
+Handled in `cli.py::main` before Redis connect: `climb` (dispatched before `build_parser()`), `headroom tee`, `ratings`, `lenses`, `panel-check`, `panel`, `queens`, `mutate`, `rates`, `doctor`, `gc`, `unblock`, `logs`/`log`, `init`, `selfupdate`, `headroom`, `run`, `spawn`, `restart`, `worker`, `board`, `view`. `spawn.py::refuse_if_worker` blocks `spawn`/`restart`/`panel` (except `panel check`)/`queens` write actions (`join`/`status`/`send`/`leave`/`serve`)/`mutate`/`gc`/`stop`/`done`/`climb` (`init`/`run`/`eval`/`status`/`stop`/`gc`, NOT `submit`) with exit `2` when `THEBEES_AGENT` is set.
 
 ## Key CLI Contracts & Exit Codes
 
@@ -38,9 +39,11 @@ Handled in `cli.py::main` before Redis connect: `headroom tee`, `ratings`, `lens
 - `poll` / `wait`: `0` delivered, `10` none/timeout (`store.py::RC_NONE`), `11` shutdown (`store.py::RC_SHUTDOWN`).
 - `verdicts`: `0` all expected non-retired verifiers `PASS`, `1` any `CHANGES_NEEDED`, `10` pending/`GONE`/empty. On live `0` pass for a 40-hex commit SHA (outside `THEBEES_AGENT`), `review_gate.mark_from_verdicts` writes `${REVIEW_GATE_MARKER_DIR:-/tmp/claude/pr-review-markers}/<sha>`.
 - `run`: one-shot headroom-routed CLI run without Redis; supports `--role`, `--lens`, `--readonly`, `--dry-run`, `--mark-gate-sha`, `--json`. Exits with the child's code (`124` on timeout, `2` on validation error or tracked-file modification during gated read-only review).
+- `climb`: no Redis required; `run` accepts `--harness`/`--no-local` and exits `3` if another controller holds `<climb_dir>`'s dir-fd `flock`; `submit` resolves `THEBEES_CLIMB_WS` or walks up to `.climb_outbox/`, exits `2` on non-`--keep` edits/renames (`edit_outside_keep`), `1` on `timeout`/`error`, `0` on structured queue/eval replies; `init`/`eval` exit `0` on `ok`, `1` on non-`ok` eval, `2` on validation error.
 - `spawn`: `3` already running, `4` inside macOS Seatbelt sandbox, `5` local-only refusal (`local.py::EXIT_REFUSED`), `2` validation error.
 - `restart`: `4` inside macOS sandbox, `3` Redis unreachable, `1` non-`waiting` (without `--force`), wrong/stale PID, SIGTERM exit timeout, or unconfirmed respawn.
 - `send`: caps `--body-file` at `cli.py::MAX_BODY_BYTES` (1 MiB), rejects symlinks escaping cwd and reserved worker kinds (`done`, `verdict` rules).
 - `selfupdate`: `detect_install` resolves mode; `run` fast-forwards and rebuilds.
-- `init`: `setup.run_init` writes config, links skills or installs Codex rules.
+- `init`: `setup.run_init` writes config, links skills, installs Codex rules, or wires `--queens-hooks` (`setup.install_queens_hooks`: Claude Code, Antigravity, OMP).
+- `queens`: `join` persists `rooms`/`cursors` in `queens.json`; `tail --unread`/`--hook` atomically drains unread peer posts (exit `10` empty, fail-open in hooks); `watch --unread`/`--first`/`--notify` streams multi-room SSE; `mcp` serves stdio JSON-RPC + opt-in `claude/channel` live push.
 - Alias: legacy config only. Installed only by `init` and a successful `selfupdate` (in process, after the rebuild); `--check` skips it. Marked shims repair atomically and target the running CLI.

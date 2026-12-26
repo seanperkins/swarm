@@ -19,7 +19,7 @@ import time
 from types import SimpleNamespace
 
 from thebees import config as thebees_config
-from thebees import blocks, lenses, local, session_model, store
+from thebees import blocks, isolate, lenses, local, session_model, store
 from thebees import headroom as thebees_headroom
 
 PICKER_TIMEOUT = 20
@@ -151,18 +151,20 @@ def pick_auto(cfg, args, r, now, mode, scores):
     track_vendors = getattr(load, "track_vendors", None)
     panel_vendors = getattr(load, "panel_vendors", None)
     needs_tools = bool(getattr(args, "lens_needs_tools", False))
-    prefer = thebees_config.prefer_for(cfg, args.role, getattr(args, "lens_label", None))
+    lens_label = getattr(args, "lens_label", None)
+    prefer = thebees_config.prefer_for(cfg, args.role, lens_label)
+    avoid = thebees_config.avoid_for(cfg, args.role, lens_label)
     if mode == "prefer":
         rows = local.status(r, cfg, skip)
         chosen = thebees_config.choose_local(
-            cfg, args.role, local.scores_of(rows), args.model, needs_tools=needs_tools, prefer=prefer,
+            cfg, args.role, local.scores_of(rows), args.model, needs_tools=needs_tools, prefer=prefer, avoid=avoid,
         )
         if chosen:
             return chosen
         chosen = thebees_config.choose(
             cfg, args.role, scores, load, model_override=args.model,
             vendor_load=vendor_load, track_vendors=track_vendors,
-            panel_vendors=panel_vendors, needs_tools=needs_tools, prefer=prefer,
+            panel_vendors=panel_vendors, needs_tools=needs_tools, prefer=prefer, avoid=avoid,
         )
         sys.stderr.write(local.fallback_note(args.room, cfg, rows, chosen))
         return chosen
@@ -173,7 +175,7 @@ def pick_auto(cfg, args, r, now, mode, scores):
         cfg, args.role, scores, load, offered, below, args.model, model_override=args.model,
         vendor_load=vendor_load, track_vendors=track_vendors,
         panel_vendors=panel_vendors, needs_tools=needs_tools,
-        prefer=prefer, prefer_only_seats=prefer_only_seats,
+        prefer=prefer, prefer_only_seats=prefer_only_seats, avoid=avoid,
     )
 
 
@@ -318,6 +320,7 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=Fal
     lens_label = getattr(args, "lens_label", None) or ""
     lens_needs_tools = bool(getattr(args, "lens_needs_tools", False))
     no_snapshot = bool(getattr(args, "no_snapshot", False))
+    blind = bool(getattr(args, "blind", False))
     ultra = bool(getattr(args, "ultra", False))
     effort = seat.get("effort") or ""
     spawn_base = getattr(args, "base", None) or ""
@@ -345,6 +348,8 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=Fal
             fields["lens_needs_tools"] = "1"
         if no_snapshot:
             fields["no_snapshot"] = "1"
+        if blind:
+            fields["blind"] = "1"
         if ultra:
             fields["ultra"] = "1"
         if spawn_base:
@@ -363,6 +368,8 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=Fal
             drop.append("lens_needs_tools")
         if not no_snapshot:
             drop.append("no_snapshot")
+        if not blind:
+            drop.append("blind")
         if not ultra:
             drop.append("ultra")
         if not effort:
@@ -405,6 +412,8 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=Fal
         extra["lens_needs_tools"] = "1"
     if no_snapshot:
         extra["no_snapshot"] = "1"
+    if blind:
+        extra["blind"] = "1"
     if ultra:
         extra["ultra"] = "1"
     if spawn_base:
@@ -508,6 +517,7 @@ def _resolve_spawn_options(cfg, args, r):
         if args.role is None:
             args.role = resolved_lens.min_role if resolved_lens else "worker"
         no_snapshot = bool(getattr(args, "no_snapshot", False))
+        blind = bool(getattr(args, "blind", False))
     else:
         if resolved_lens:
             lens_label = resolved_lens.label
@@ -523,6 +533,7 @@ def _resolve_spawn_options(cfg, args, r):
                 args.role = existing.get("role") or "worker"
                 role_inherited = True
         no_snapshot = bool(getattr(args, "no_snapshot", False)) or (existing.get("no_snapshot") == "1")
+        blind = bool(getattr(args, "blind", False)) or (existing.get("blind") == "1")
 
     if (resolved_lens or lens_label) and not thebees_config.is_readonly_role(cfg, args.role):
         return (
@@ -563,6 +574,7 @@ def _resolve_spawn_options(cfg, args, r):
     args.lens_label = lens_label
     args.lens_needs_tools = lens_needs_tools
     args.no_snapshot = no_snapshot
+    args.blind = blind
     args.lens_body = lens_body
     args.ultra = member_ultra
     return None
@@ -1015,6 +1027,32 @@ def _wait_for_restart_confirm(r, room, agent, new_pid, ready_path, timeout):
         time.sleep(0.05)
 
 
+def _restart_model(cfg, harness, seat_cfg, member, cmd_info):
+    """Model to pass on restart, preserving `<provider>/` for omp seats when Redis recorded a bare model id."""
+    model = member.get("model") or cmd_info.get("model") or None
+    if seat_cfg.get("kind") != "omp" or not model or "/" in model:
+        return model
+    cmd_model = cmd_info.get("model") or ""
+    if "/" in cmd_model and (
+        cmd_model.rpartition("/")[2] == model
+        or (thebees_config.is_local(seat_cfg) and not isolate.omp_model_problem(cmd_model))
+    ):
+        return cmd_model
+    served = [
+        entry["model"]
+        for entry in (cfg.get("models") or ())
+        if isinstance(entry, dict) and harness in (entry.get("seats") or ()) and isinstance(entry.get("model"), str)
+    ]
+    exact = [m for m in served if "/" in m and m.rpartition("/")[2] == model]
+    if len(exact) == 1:
+        return exact[0]
+    if thebees_config.is_local(seat_cfg):
+        valid = [m for m in served if not isolate.omp_model_problem(m)]
+        if len(valid) == 1:
+            return valid[0]
+    return model
+
+
 def run_restart(args, *, before_launch=None):
     """Stop one worker process and respawn it in place with its recorded spawn flags.
 
@@ -1084,12 +1122,12 @@ def run_restart(args, *, before_launch=None):
 
     cfg = thebees_config.load()
     try:
-        thebees_config.seat(cfg, harness)
+        seat_cfg = thebees_config.seat(cfg, harness)
     except SystemExit as exc:
         sys.stderr.write(f"thebees restart: {exc}\n")
         return 1
 
-    model = member.get("model") or cmd_info.get("model") or None
+    model = _restart_model(cfg, harness, seat_cfg, member, cmd_info)
     effort = member.get("effort") or cmd_info.get("effort") or None
     workspace = getattr(args, "workspace", None) or member.get("workspace") or cmd_info.get("workspace") or None
     role = member.get("role") or "worker"
@@ -1151,6 +1189,7 @@ def run_restart(args, *, before_launch=None):
         lens_label=member.get("lens") or "",
         lens_needs_tools=member.get("lens_needs_tools") == "1",
         no_snapshot=member.get("no_snapshot") == "1",
+        blind=member.get("blind") == "1",
         ultra=member.get("ultra") == "1",
     )
     join_or_rejoin(

@@ -168,6 +168,19 @@ class ThebeesBoardTests(BoardCase):
             self.assertIn(" $2.00", roster)
             self.assertIn("~$3.50", text_of(app.query_one("#header")))
 
+    async def test_partial_cost_with_unknown_tokens_is_marked(self):
+        self.r.hset(
+            store.k_member(ROOM, "w1"),
+            mapping={"tokens_in": 1000, "cost_usd": 1.25, "cost_estimated": "1", "cost_unknown_tokens": "500"},
+        )
+        detail = board.usage_detail(self.r.hgetall(store.k_member(ROOM, "w1")))
+        self.assertIn("~$1.25+ (500 unpriced)", detail)
+        app = self.make_app()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.load(app, pilot)
+            self.assertIn("~$1.25+", text_of(app.query_one("#roster")))
+            self.assertIn("~$1.25+", text_of(app.query_one("#header")))
+
     async def test_header_totals_and_card_usage(self):
         self.r.hset(
             store.k_member(ROOM, "w1"),

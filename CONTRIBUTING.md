@@ -12,6 +12,7 @@ Check every row that touches your change:
 | Joining rooms, `thebees wait` / `poll` / `watch.sh`, addressing (`--to`, `--cc`, `--kind`), verdicts, notes, search | `skills/rooms/SKILL.md`, `skills/rooms/scripts/watch.sh` |
 | Headroom meters, seat/model/role selection, local inference seats, rates/ratings, cost/compaction settings | `skills/headroom/SKILL.md` |
 | Cross-engineer coordinator mesh (`thebees queens`), hub config, trust boundary | `skills/queens/SKILL.md`, `docs/queens.md` |
+| Autonomous metric hillclimbing (`thebees climb`), evaluator/adapter contract, worker/referee/stretch prompts | `skills/climb/SKILL.md`, `src/thebees/prompts/climb_*.md`, `examples/climb-studio-adapter.sh` |
 | Behavior expected of spawned headless workers and verifiers | `src/thebees/prompts/worker.md` |
 | Built-in verifier lenses (`thebees lenses`, `thebees panel-check`, `--lens`) | `src/thebees/prompts/lenses/*.md`, `src/thebees/lenses.py`, `src/thebees/panel.py` |
 | Reference docs & starter config | `docs/cli.md`, `docs/seats.md`, `docs/board.md`, `docs/setup.md`, `docs/queens.md`, `docs/architecture.md`, `examples/config.yaml`, `examples/global-rules.md` |

@@ -129,12 +129,13 @@ see [JSON for the Headroom app](seats.md#json-for-the-headroom-app) for the outp
 
 ## 3. Install the bundled skills
 
-The repo ships four agent skills:
+The repo ships five agent skills:
 
 - `skills/rooms` (`thebees-rooms`) - peer-to-peer room coordination and message etiquette
 - `skills/thebees` (`thebees`) - coordinator workflow for planning, worktrees, spawning, watching, and retiring
 - `skills/headroom` (`thebees-headroom`) - walks you through model preferences, local inference and quota meters
 - `skills/queens` (`thebees-queens`) - coordinator-to-coordinator mesh over a hosted Queens hub (`thebees queens`)
+- `skills/climb` (`thebees-climb`) - Redis-free autonomous metric hillclimbing (`thebees climb`)
 
 Link or copy them into your harness skills directories:
 
@@ -145,6 +146,7 @@ ln -sfn "$PWD/skills/thebees" ~/.claude/skills/thebees
 ln -sfn "$PWD/skills/rooms" ~/.claude/skills/thebees-rooms
 ln -sfn "$PWD/skills/headroom" ~/.claude/skills/thebees-headroom
 ln -sfn "$PWD/skills/queens" ~/.claude/skills/thebees-queens
+ln -sfn "$PWD/skills/climb" ~/.claude/skills/thebees-climb
 
 # Gemini / Antigravity
 mkdir -p ~/.gemini/skills
@@ -152,6 +154,7 @@ ln -sfn "$PWD/skills/thebees" ~/.gemini/skills/thebees
 ln -sfn "$PWD/skills/rooms" ~/.gemini/skills/thebees-rooms
 ln -sfn "$PWD/skills/headroom" ~/.gemini/skills/thebees-headroom
 ln -sfn "$PWD/skills/queens" ~/.gemini/skills/thebees-queens
+ln -sfn "$PWD/skills/climb" ~/.gemini/skills/thebees-climb
 ```
 
 ## 4. Add repo-room rules to each harness

@@ -74,3 +74,11 @@ cannot use `auto` or `echo` (rejected with exit `2`). They wake every named reci
   inside a Seatbelt sandbox (children inherit Seatbelt and cannot drop it).
 - `thebees worker` strips `CMUX_*` env vars, `/cmux-cli-shims` PATH entries, `CLAUDECODE`, and `CLAUDE_CODE_ENTRYPOINT`
   before spawning seats so nested headless sessions stay isolated from interactive terminal hooks.
+
+## Isolated hillclimb (`thebees climb`)
+
+- **No Redis required:** `cli.py::main` dispatches `raw_argv[0] == "climb"` straight to `climb_cmd.dispatch`, storing per-climb state under `<state_root>/.climbs/<id>/` (`plan.json`, `state.json`, `best/`, `cache/evals.jsonl`, `backend_state/`, `eval_runs/`, `logs/`, `staging/`, `history.jsonl`, `stop`).
+- **Safe FS & locking:** `climb.py` and `climb_cmd.py` reuse `staging.py` (`O_NOFOLLOW`, `O_NONBLOCK`, `S_ISREG`, `st_nlink == 1`, `O_CREAT|O_EXCL`, fail-closed `flock_dir_bounded`). `run` holds a non-blocking dir-fd `flock` on `<climb_dir>/` while `EvalCache` locks its separate `cache/` subdirectory so concurrent cache ops never self-deadlock; `gc` skips flocked active climbs.
+- **Atomic dropbox IPC & non-`--keep` guard:** Worker legs run `thebees climb submit` (exempt from `refuse_if_worker`) against `.climb_outbox/` and `.climb_inbox/` with strict hex ID, size, unread-count, and rate limits. Both `submit` and the host handler check `panel.hardened_git()` status in `git` mode (or directory walk in `spec` mode) and reject edits/untracked files/renames outside `--keep`.
+- **FIFO `EvalQueue` & deterministic backend state:** Confirmation runs (`confirm_runs > 1`) execute synchronously on the queue thread, counting against `max_gpu_evals`/`max_evals_per_hour`, with `peak_raw_score` anchoring simplicity jitter tie-breaks so incumbents cannot ratchet downward. `backend_state/<ticket_id>-r<run_idx>.json` is deterministic across retries/timeouts; `SSH_AUTH_SOCK` and `CLIMB_STUDIO_*` pass only to `SubprocessBackend` (never `LocalBackend`).
+- **Zero-tools fail-closed oversight:** Plateau referee (`prompts/climb_referee.md`) and stretch-target generator (`prompts/climb_stretch.md`) run via `run_cmd.invoke_oneshot(..., zero_tools=True, record_blocks=False)` with redacted digests and `THEBEES_CLIMB_*` stripped; if no unthrottled Claude seat is available, the controller halts cleanly instead of downgrading.

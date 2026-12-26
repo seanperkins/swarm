@@ -1,6 +1,6 @@
 # Worker: Headless Member Runtime
 
-> Generated: 2026-12-08 | Base commit: 69d5906 | Token-lean codemap
+> Generated: 2026-12-26 | Base commit: 5f54f5e | Token-lean codemap
 
 Sources: `src/thebees/worker.py`, `src/thebees/transcript.py`, `src/thebees/blocks.py`, `src/thebees/isolate.py`, `src/thebees/session_model.py`, `src/thebees/omp_providers.py`.
 
@@ -25,10 +25,10 @@ run_worker(args) -> install SIGTERM/SIGHUP exit_on_signal -> Worker(args, cfg)
 
 | Area | Symbols | Behavior |
 |---|---|---|
-| Live transcripts | `transcript.py::TranscriptTailer`, `format_event`, `Worker.watch_model` | Streams formatted Claude/Codex/OMP/agy tool calls, text, errors, and turn headers to `<state_dir>/<room>/<agent>.log` in real time while the seat runs |
+| Live transcripts | `transcript.py::TranscriptTailer`, `format_event`, `Worker.watch_model` | Streams prefixed Claude/Codex/OMP/agy tool calls, text, errors, and turn headers to `<state_dir>/<room>/<agent>.log` in real time while the seat runs |
 | Wake batching | `worker.py::WakeCollector` (`add_many`, `finish`), `Worker.coalesce`, `filter_stale_panel_reviews` | Bounds wake batches (`WAKE_MAX_POSTS=100`, `WAKE_MAX_BYTES=200 KiB`), preserves brief & stop signals, skips carried posts already handled, drops superseded or checkout-mismatched `panel-review:<sha>` wakes |
 | Seat launchers | `worker.py::claude_seat`, `codex_seat`, `omp_seat`, `agy_seat`, `cmd_seat`, `launcher`, `Worker.clean_agy_conversation`, `Worker.cleanup_agy_session` | Builds per-harness CLI argv, resume flags, read-only lockdown (Claude `--disallowedTools` / `agy --sandbox --mode plan`), and workspace snapshots (`workspace_snapshot`, skipped with `--no-snapshot`); hides `agy` worker conversations immediately after read-only turns and on rotation/drop/retirement for writable workers by archiving via `ConversationService/UpdateConversation` (`archived: true`, `tags: ["thebees"]`, keeping transcripts on disk) with fallback to `agy conversations clean --yes` (opt-out: `THEBEES_KEEP_AGY_CONVERSATIONS=1`) |
-| Prompts & lenses | `worker.py::default_worker_prompt`, `default_ultra_prompt`, `Worker.system_prompt` | Loads `prompts/worker.md` + appends `prompts/ultra.md` (or `ULTRA_VERIFIER_GUIDE` for readonly verifiers) when `ultra` is active + appends `<state_dir>/<room>/<agent>.lens` if present |
+| Prompts & lenses | `worker.py::default_worker_prompt`, `default_writer_rubric`, `default_ultra_prompt`, `Worker._is_blind`, `Worker.system_prompt` | Loads `prompts/worker.md` (switching inbox/search guidance when `blind=1`) + appends `prompts/writer_rubric.md` for non-readonly writers + appends `prompts/ultra.md` (or `ULTRA_VERIFIER_GUIDE` for readonly verifiers) when `ultra` is active + appends `<state_dir>/<room>/<agent>.lens` if present |
 | Verdict promotion | `worker.py::auto_kind`, `Worker.wake` | Promotes trailing `VERDICT:` lines from read-only seats to `kind="verdict"` with parsed `sha`/`status` |
 | State migration | `worker.py::Worker.follow_move`, `Worker._migrate_state_dir`, `Worker._own_state_names` | Moves `<agent>.{log,usage,lens,session,context,cold,...}` and pid file when `thebees room roll` redirects the room |
 | Cold rotation | `worker.py::Worker.cold_rotation_reason`, `mark_cold_rotating`, `catch_up_note` | Rotates long/stale sessions (`cold_minutes`, `cold_context_tokens`) and injects catch-up summary |

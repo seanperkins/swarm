@@ -685,6 +685,10 @@ def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=Tr
     Never overwrites variables already present in `base_env`.
     """
     global _WARNED_MISSING_SCCACHE
+    existing = base_env if base_env is not None else os.environ
+    disable_flag = existing.get("THEBEES_NO_BUILD_CACHE")
+    if respect_disable_env and disable_flag in ("1", "true", "TRUE", "yes"):
+        return {}, []
     if respect_disable_env and os.environ.get("THEBEES_NO_BUILD_CACHE") in ("1", "true", "TRUE", "yes"):
         return {}, []
     bc = (cfg or {}).get("build_cache")
@@ -692,8 +696,6 @@ def env_for_workspace(cfg, workspace, base_env=None, *, seat_kind=None, touch=Tr
         return {}, []
     if not workspace or "\x00" in workspace or not os.path.isdir(workspace):
         return {}, []
-
-    existing = base_env if base_env is not None else os.environ
     root = cache_root(cfg)
     try:
         repo_id, repo_slug = repo_identity(workspace, strict=strict_git)

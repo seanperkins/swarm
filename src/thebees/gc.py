@@ -947,6 +947,36 @@ def _newest_mtime(room_dir):
     return newest
 
 
+def _quarantine_has_live_entries(qroot, now):
+    if not os.path.lexists(qroot):
+        return False
+    if os.path.islink(qroot) or not os.path.isdir(qroot):
+        return True
+    try:
+        entries = os.listdir(qroot)
+    except OSError:
+        return True
+    for name in entries:
+        stamp_str, sep, _ = name.partition("-")
+        if not sep or not stamp_str.isdigit():
+            return True
+        if now - int(stamp_str) < panel_cmd.QUARANTINE_TTL_SECS:
+            return True
+    return False
+
+
+def _has_live_worktree_entries(room_dir, now):
+    qroot = os.path.join(room_dir, panel_cmd.QUARANTINE_DIRNAME)
+    for name in os.listdir(room_dir):
+        if name == panel_cmd.QUARANTINE_DIRNAME:
+            if _quarantine_has_live_entries(qroot, now):
+                return True
+            continue
+        if name.startswith((panel_cmd.WORKTREE_PREFIX, ".pruning-", ".pruning-bak-")):
+            return True
+    return False
+
+
 def _gc_logs(snap, state_root, cfg, url, *, max_age_days, dry_run, force):
     removed, skipped = [], []
     if (snap.r is None or snap.incomplete) and not force:
@@ -973,7 +1003,7 @@ def _gc_logs(snap, state_root, cfg, url, *, max_age_days, dry_run, force):
             skipped.append({"kind": "room_state", "room": room_name, "path": room_dir, "bytes": 0, "reason": "has live worker PID"})
             continue
         try:
-            if any(name.startswith((panel_cmd.WORKTREE_PREFIX, ".pruning-", ".pruning-bak-")) for name in os.listdir(room_dir)):
+            if _has_live_worktree_entries(room_dir, now):
                 skipped.append({
                     "kind": "room_state", "room": room_name, "path": room_dir, "bytes": 0,
                     "reason": "still contains panel-wt-* worktree(s)",
@@ -999,7 +1029,7 @@ def _gc_logs(snap, state_root, cfg, url, *, max_age_days, dry_run, force):
             skipped.append({**item, "reason": "room state updated concurrently during gc"})
             continue
         try:
-            if any(name.startswith((panel_cmd.WORKTREE_PREFIX, ".pruning-", ".pruning-bak-")) for name in os.listdir(room_dir)):
+            if _has_live_worktree_entries(room_dir, now):
                 skipped.append({**item, "reason": "still contains panel-wt-* worktree(s)"})
                 continue
         except OSError:
@@ -1015,6 +1045,15 @@ def _gc_logs(snap, state_root, cfg, url, *, max_age_days, dry_run, force):
             ):
                 skipped.append({**item, "reason": "active room in Redis"})
                 continue
+        qroot = os.path.join(room_dir, panel_cmd.QUARANTINE_DIRNAME)
+        if os.path.isdir(qroot) and not os.path.islink(qroot):
+            panel_cmd._purge_expired_quarantine(qroot, now=now)
+        try:
+            if _has_live_worktree_entries(room_dir, now):
+                skipped.append({**item, "reason": "still contains panel-wt-* worktree(s)"})
+                continue
+        except OSError:
+            continue
         try:
             _safe_rmtree_inside(room_dir, state_root)
             removed.append(item)

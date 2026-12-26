@@ -40,6 +40,8 @@ MAX_BRIEF_ROWS = 40
 STAGES = ("all", "chaos-first")
 GIT_TIMEOUT = 120
 DONE_PID_WAIT_SECONDS = 2.0
+ROUND_ROOM_RE = re.compile(r"(?:^|[-_])r(?:[2-9]|[1-9]\d+)$", re.IGNORECASE)
+RETHINK_CHECKPOINT_ROUNDS = (4, 8)
 
 
 class PanelError(Exception):
@@ -275,6 +277,10 @@ def _release_git_lock(path):
         os.unlink(path)
 
 
+QUARANTINE_DIRNAME = ".pruning-quarantine"
+QUARANTINE_TTL_SECS = 3600
+
+
 def _purge_private_dir(path):
     """Remove an already-detached private backup directory without touching live paths."""
     if not path or not os.path.lexists(path):
@@ -292,6 +298,62 @@ def _purge_private_dir(path):
                     os.rmdir(sub)
     with contextlib.suppress(OSError):
         os.rmdir(path)
+
+
+def _purge_expired_quarantine(quarantine_root, now=None):
+    """Remove quarantined backup directories older than `QUARANTINE_TTL_SECS` and drop the root when empty.
+
+    Returns True when at least one entry or the root directory was removed.
+    """
+    if not os.path.isdir(quarantine_root) or os.path.islink(quarantine_root):
+        return False
+    current = time.time() if now is None else now
+    try:
+        entries = list(os.listdir(quarantine_root))
+    except OSError:
+        return False
+    changed = False
+    for name in entries:
+        stamp_str, sep, _ = name.partition("-")
+        if not sep or not stamp_str.isdigit():
+            continue
+        if current - int(stamp_str) >= QUARANTINE_TTL_SECS:
+            _purge_private_dir(os.path.join(quarantine_root, name))
+            changed = True
+    try:
+        os.rmdir(quarantine_root)
+        changed = True
+    except OSError:
+        pass
+    return changed
+
+
+def _quarantine_backup_dir(backup_dir, parent_dir, nonce):
+    """Move `backup_dir` into a delayed quarantine folder instead of unlinking inodes immediately.
+
+    Avoids destroying bytes written by an external process holding an open writable fd to a tracked
+    file between the final `lstat` check and purge. Falls back to immediate purge only if the move fails.
+    """
+    if not backup_dir or not os.path.lexists(backup_dir):
+        return None
+    qroot = os.path.join(parent_dir, QUARANTINE_DIRNAME)
+    try:
+        if os.path.islink(qroot):
+            _purge_private_dir(backup_dir)
+            return None
+        os.makedirs(qroot, mode=0o700, exist_ok=True)
+        st = os.lstat(qroot)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            _purge_private_dir(backup_dir)
+            return None
+        _purge_expired_quarantine(qroot)
+        os.makedirs(qroot, mode=0o700, exist_ok=True)
+        dest = os.path.join(qroot, f"{int(time.time())}-{nonce}")
+        os.rename(backup_dir, dest)
+        return dest
+    except OSError:
+        _purge_private_dir(backup_dir)
+        return None
 
 
 def _remove_clean_worktree(repo_root, wt_path, expected_sha):
@@ -335,19 +397,32 @@ def _remove_clean_worktree(repo_root, wt_path, expected_sha):
             dot_dst = os.path.join(staging, ".git")
             with contextlib.suppress(OSError):
                 os.link(moved_dot_git, dot_dst)
-        for _, orig_path, bak_path, _, _, _ in reversed(moved_files):
+        keep_backup = False
+        for _, orig_path, bak_path, _, _, sig in reversed(moved_files):
             os.makedirs(os.path.dirname(orig_path), exist_ok=True)
+            linked = False
             try:
                 os.link(bak_path, orig_path)
+                linked = True
             except FileExistsError:
                 pass
             except OSError:
-                pass
+                keep_backup = True
+            if not linked:
+                try:
+                    cur = os.lstat(bak_path)
+                    if (cur.st_ino, cur.st_mtime_ns, cur.st_size, cur.st_mode) != sig:
+                        keep_backup = True
+                except OSError:
+                    pass
         _release_git_lock(index_lock)
         _release_git_lock(head_lock)
         index_lock = head_lock = None
         _git(repo_root, "worktree", "move", staging, wt_path)
-        _purge_private_dir(backup_dir)
+        if keep_backup:
+            _quarantine_backup_dir(backup_dir, parent_dir, nonce)
+        else:
+            _purge_private_dir(backup_dir)
 
     if (
         not gitdir
@@ -489,7 +564,7 @@ def _remove_clean_worktree(repo_root, wt_path, expected_sha):
         restore()
         return False, str(exc)
     head_lock = index_lock = None
-    _purge_private_dir(backup_dir)
+    _quarantine_backup_dir(backup_dir, parent_dir, nonce)
     return True, ""
 
 
@@ -661,7 +736,7 @@ def _signal_rows(check):
     ]
 
 
-def review_brief(*, lens, head, base, range_from, check, invariants=None, mutants=(), note=""):
+def review_brief(*, lens, head, base, range_from, check, invariants=None, mutants=(), note="", review_round=1):
     """The review request posted to one verifier.
 
     Everything in it is generated here or validated first: full commit ids, counts, paths reduced to a plain
@@ -669,11 +744,22 @@ def review_brief(*, lens, head, base, range_from, check, invariants=None, mutant
     test printed, is copied into it.
     """
     context = [panel.safe_path(c["path"]) for c in check["repo_context"] if not c["untrusted_in_diff"]]
+    delta_lines = (
+        [
+            f"Re-verification round {review_round}: check ONLY whether your prior blocking findings are fixed and "
+            f"whether the delta {range_from[:12]}..{head[:12]} introduced a new P0/P1 regression. Do NOT raise new "
+            "blocking findings on unchanged code already reviewed in earlier rounds, and do NOT block on P2 "
+            "hardening or synthetic inputs impossible from real callers."
+        ]
+        if range_from != base
+        else []
+    )
     lines = [
         f"Panel review, {lens} lens.",
         f"Commit under review (HEAD): {head}",
         f"Merge base: {base}",
         f"Review `git diff {range_from}..{head}` in your workspace, a detached checkout of that commit.",
+        *delta_lines,
         f"Diff size: {check['files_changed']} files, +{check['lines_added']}/-{check['lines_removed']} lines.",
         *_listed("Changed files:", [panel.safe_path(p) for p in check["changed_paths"]]),
         *([f"Invariants the change must keep: {invariants}"] if invariants else []),
@@ -1239,7 +1325,7 @@ def _has_unread_review_post(ctx, agent, sha):
         cursor = last_seen
 
 
-def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=None, mutants=(), note="", dry_run=False):
+def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=None, mutants=(), note="", dry_run=False, after_rethink=False):
     """Point the track's panel at `new_sha`; the one path `panel spawn` and `panel reverify` share.
 
     Verifiers that passed `new_sha` or already work in its worktree are left alone. Every other live one must be
@@ -1250,8 +1336,24 @@ def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=Non
     another commit's checkout. Returns (worktree path, report).
     """
     new_wt = _worktree_path(ctx.room, ctx.track, new_sha)
+    prev_sha = state.get("head_sha")
+    prev_rounds = max(int(state.get("rounds") or 0), len(_sha_wts(state)))
+    next_round = prev_rounds if (prev_sha == new_sha and prev_rounds > 0) else (prev_rounds + 1)
+    if (
+        prev_sha
+        and prev_sha != new_sha
+        and (next_round in RETHINK_CHECKPOINT_ROUNDS or next_round >= RETHINK_CHECKPOINT_ROUNDS[-1])
+        and not after_rethink
+        and int(state.get("rethink_cleared_round") or 0) < next_round
+    ):
+        raise PanelError(
+            2,
+            f"review round {next_round} blocked for track {ctx.track or '-'}: already ran {next_round - 1} rounds "
+            "without quorum. Stop patching edge cases, run /rethink to cut scope/complexity or consult the user, "
+            "then pass --after-rethink",
+        )
     statuses = _verdict_statuses(ctx, new_sha)
-    report = {"passed": [], "current": [], "retargeted": [], "not_present": [], "failed": [], "pruned": []}
+    report = {"passed": [], "current": [], "retargeted": [], "not_present": [], "failed": [], "pruned": [], "round": next_round}
     meta_key = store.k_meta(ctx.room)
     targets = []
     for member in _track_verifiers(ctx):
@@ -1302,7 +1404,7 @@ def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=Non
                 review_brief(
                     lens=panel.safe_path(member.get("lens") or "verifier"), head=new_sha, base=base_sha,
                     range_from=prev_sha if reviewed_prev.get(member["agent"]) in store.VERDICT_STATUSES else base_sha,
-                    check=check, invariants=invariants, mutants=mutants, note=note,
+                    check=check, invariants=invariants, mutants=mutants, note=note, review_round=next_round,
                 ),
             )
             for member in targets
@@ -1312,7 +1414,9 @@ def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=Non
             _remove_worktree(ctx.repo.root, new_wt)
         raise
 
-    state.update(head_sha=new_sha, sha_wts={**_sha_wts(state), new_sha: new_wt})
+    state.update(head_sha=new_sha, sha_wts={**_sha_wts(state), new_sha: new_wt}, rounds=next_round)
+    if after_rethink:
+        state["rethink_cleared_round"] = next_round
     _write_state(ctx.r, ctx.room, ctx.track, state)
     for member, brief in briefs:
         _retarget_one(ctx, member, new_wt, new_sha, brief, report, room_roots=room_roots)
@@ -1325,8 +1429,9 @@ def _spawn_verifier(ctx, spec, label, base, workspace, sha, brief, *, ultra=Fals
     agent = agent_id(ctx.track, label)
     args = SimpleNamespace(
         url=ctx.url, room=ctx.room, room_given=True, agent=agent, harness=None, effort=None, model=None,
-        role=None, lens=spec, no_snapshot=False, ultra=ultra, track=ctx.track or None, group=None, workspace=workspace,
-        brief=None, brief_text=brief, brief_topic=store.panel_review_topic(sha), frm=ctx.frm, base=base,
+        role=None, lens=spec, no_snapshot=False, blind=True, ultra=ultra, track=ctx.track or None, group=None,
+        workspace=workspace, brief=None, brief_text=brief, brief_topic=store.panel_review_topic(sha),
+        frm=ctx.frm, base=base,
     )
     code, _, err = _run_quiet(spawn.run_spawn, args)
     return agent, (None if code == 0 else {"agent": agent, "exit": code, "error": err})
@@ -1429,6 +1534,12 @@ def _cmd_spawn(args, r):
         for _, label in to_spawn:
             _refuse_mismatched_member(ctx, label)
         state, prior_wts = _read_state(r, room, track, dry_run=dry_run)
+        if not state and ROUND_ROOM_RE.search(room) and not getattr(args, "allow_new_room", False):
+            raise PanelError(
+                2,
+                f"room {room!r} looks like a fresh fix-round room (-rN); reuse the existing room with "
+                f"`thebees panel reverify --room <room> --sha {head}` instead (or pass --allow-new-room)",
+            )
         _refuse_other_repo(state, repo)
         state = state or {}
         state.update(
@@ -1437,6 +1548,7 @@ def _cmd_spawn(args, r):
         )
         panel_wt, report = _retarget_track_verifiers(
             ctx, state, head, check=check, invariants=invariants, mutants=mutants, dry_run=dry_run,
+            after_rethink=bool(getattr(args, "after_rethink", False)),
         )
         result = {
             "room": room, "track": track, "head_sha": head, "base_sha": merge_base, "workspace": panel_wt,
@@ -1497,6 +1609,7 @@ def _cmd_reverify(args, r):
         state = fresh_state
         panel_wt, report = _retarget_track_verifiers(
             ctx, state, new_sha, note=" ".join((getattr(args, "note", None) or "").split()), dry_run=dry_run,
+            after_rethink=bool(getattr(args, "after_rethink", False)),
         )
     undeclared = [lens for lens in report.get("required_lenses", ()) if lens not in state["expected_lenses"]]
     if undeclared:
@@ -1693,16 +1806,41 @@ def _clean_track(
         return False
 
 
+def _stop_panel_verifiers(r, room, agents, *, frm="coordinator", reason="panel clean --force"):
+    """Post `__SHUTDOWN__` and write stop sentinels for present panel verifiers."""
+    stopped = []
+    for agent in agents:
+        r.xadd(store.k_stream(room), store.make_fields(frm, agent, store.SHUTDOWN))
+        try:
+            spawn.write_stop_sentinels(room, agent, reason, r=r)
+        except OSError as exc:
+            sys.stderr.write(
+                f"thebees panel clean: warning: stop file for {store.terminal_line(agent)} failed: {exc}\n"
+            )
+        stopped.append(agent)
+    return stopped
+
+
+def _track_matches_repo(state, repo, *, all_repos=False):
+    declared = state.get("repo_root")
+    real = _safe_realpath(declared) if isinstance(declared, str) and declared.strip() else None
+    if real is None:
+        return False
+    return True if all_repos else real == repo.root
+
+
 def cleanup_room_panel_worktrees(r, room, *, repo_dir=None, force=False, allow_present=False, track=None, all_repos=False):
     """Remove the panel worktrees a room recorded; returns 0, or 1 when anything was refused or left behind.
 
     Only `sha_wts` is emptied. Each panel's expected lenses and base and head commits stay in the room's meta,
     so the quorum is as pending or as passed after the cleanup as before it. Unless `force` or `allow_present`
     (for `thebees done`, which has just stopped the workers), nothing is removed while a verifier of a selected
-    track is present. By default, a recorded path is removed only when it is a panel worktree under the thebees
-    state directory that the repository at `repo_dir` (default: the current directory) lists as its own; with
-    `all_repos=True` (used by `thebees done` and `thebees panel clean --all-repos`), each track is validated
-    against its own declared `repo_root` with the same state-directory, room-ownership, and `panel-wt-` checks.
+    track is present. When `force` is set (and not `allow_present`), present read-only verifiers on the
+    cleaned track(s) are sent `__SHUTDOWN__` and a stop sentinel before their worktrees are removed. By default,
+    a recorded path is removed only when it is a panel worktree under the thebees state directory that the
+    repository at `repo_dir` (default: the current directory) lists as its own; with `all_repos=True` (used by
+    `thebees done` and `thebees panel clean --all-repos`), each track is validated against its own declared
+    `repo_root` with the same state-directory, room-ownership, and `panel-wt-` checks.
     """
     states = store.parse_panel_states(r, room)
     if track is not None:
@@ -1712,43 +1850,71 @@ def cleanup_room_panel_worktrees(r, room, *, repo_dir=None, force=False, allow_p
         sys.stderr.write(
             f"thebees panel clean: the panel state of track {store.terminal_line(name or '-')} cannot be read; skipped\n"
         )
-    pending = {t: state for t, state in states.items() if state and _sha_wts(state)}
+    valid_tracks = {t: state for t, state in states.items() if state}
+    pending = {t: state for t, state in valid_tracks.items() if _sha_wts(state)}
+    roster = store.list_roster(r, room)
+    cfg_loaded = thebees_config.load()
     if not pending:
-        return 1 if corrupt else 0
+        has_live_orphans = bool(
+            force and not allow_present and any(
+                m["present"] and m.get("state") != "retired" and (m.get("track") or "") in valid_tracks
+                and thebees_config.is_readonly_role(cfg_loaded, m.get("role"))
+                for m in roster
+            )
+        )
+        if not has_live_orphans:
+            return 1 if corrupt else 0
     try:
         _claim_or_verify_panel_owner(r, room)
     except PanelError as exc:
         sys.stderr.write(f"thebees panel clean: {store.terminal_line(str(exc))}; nothing was removed\n")
         return 1
-    roster = store.list_roster(r, room)
-    if not (force or allow_present):
-        cfg = thebees_config.load()
+    if pending and not (force or allow_present):
         live = sorted(
             m["agent"] for m in roster
             if m["present"] and m.get("state") != "retired" and (m.get("track") or "") in pending
-            and thebees_config.is_readonly_role(cfg, m.get("role"))
+            and thebees_config.is_readonly_role(cfg_loaded, m.get("role"))
         )
         if live:
             safe_live = ", ".join(store.terminal_line(agent) for agent in live)
             sys.stderr.write(
-                f"thebees panel clean: verifier(s) {safe_live} are still present; stop them or pass --force. "
-                "Nothing was removed.\n"
+                f"thebees panel clean: verifier(s) {safe_live} are still present; stop them, run `thebees done`, "
+                "or pass --force to stop them and remove worktrees. Nothing was removed.\n"
             )
             return 1
-    state_root = os.path.realpath(store.state_root())
-    room_roots = _room_state_roots(r, room, state_root)
-    if allow_present and not force and DONE_PID_WAIT_SECONDS > 0:
-        deadline = time.monotonic() + DONE_PID_WAIT_SECONDS
-        while _live_pid_workspaces(store.list_roster(r, room), room_roots) and time.monotonic() < deadline:
-            time.sleep(0.05)
-    keep_dirty = bool((allow_present or all_repos) and not force)
-    cfg_loaded = thebees_config.load() if not (force or allow_present) else None
+    repo = None
     if not all_repos:
         try:
             repo = _load_repo(repo_dir or os.getcwd())
         except PanelError as exc:
             sys.stderr.write(f"thebees panel clean: {store.terminal_line(str(exc))}; nothing was removed\n")
             return 1
+    state_root = os.path.realpath(store.state_root())
+    room_roots = _room_state_roots(r, room, state_root)
+    if force and not allow_present:
+        stop_tracks = {
+            t for t, state in valid_tracks.items()
+            if _track_matches_repo(state, repo, all_repos=all_repos)
+        }
+        live_to_stop = sorted(
+            m["agent"] for m in roster
+            if m["present"] and m.get("state") != "retired" and (m.get("track") or "") in stop_tracks
+            and thebees_config.is_readonly_role(cfg_loaded, m.get("role"))
+        )
+        if live_to_stop:
+            _stop_panel_verifiers(r, room, live_to_stop)
+            if DONE_PID_WAIT_SECONDS > 0:
+                deadline = time.monotonic() + DONE_PID_WAIT_SECONDS
+                while any(_member_has_live_pid(room_roots, agent) for agent in live_to_stop) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+    if not pending:
+        return 1 if corrupt else 0
+    if allow_present and not force and DONE_PID_WAIT_SECONDS > 0:
+        deadline = time.monotonic() + DONE_PID_WAIT_SECONDS
+        while _live_pid_workspaces(store.list_roster(r, room), room_roots) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    keep_dirty = bool((allow_present or all_repos) and not force)
+    if not all_repos:
         results = [
             _clean_track(
                 r, room, name, repo, state_root,
@@ -1839,6 +2005,8 @@ def add_arguments(options):
     sub.add_argument("--mutate-file", help="`thebees mutate --json` report for this commit, kept outside the workspace")
     sub.add_argument("--from", dest="frm", type=store.ident, default="coordinator", help="who posts the review requests")
     sub.add_argument("--ultra", action="store_true", help="enable ULTRA COOK verifier bar (adds simplifier + promotes verifier-lite)")
+    sub.add_argument("--allow-new-room", action="store_true", help="allow creating a new room whose name ends in -rN")
+    sub.add_argument("--after-rethink", action="store_true", help="acknowledge /rethink or scope cut after a review-round checkpoint")
     sub.add_argument("--dry-run", action="store_true", help="show what would be spawned and change nothing")
 
     sub = action("reverify", "move a track's panel to a new commit and ask it to review again")
@@ -1846,9 +2014,10 @@ def add_arguments(options):
     sub.add_argument("--workspace", help="clean git worktree that must be at --sha")
     sub.add_argument("--note", help="a line for the verifiers about what changed")
     sub.add_argument("--from", dest="frm", type=store.ident, default="coordinator", help="who posts the review requests")
+    sub.add_argument("--after-rethink", action="store_true", help="acknowledge /rethink or scope cut after a review-round checkpoint")
     sub.add_argument("--dry-run", action="store_true", help="show who would be retargeted and change nothing")
 
     sub = action("clean", "remove a room's panel worktrees, keeping what the panels expect")
-    sub.add_argument("--force", action="store_true", help="remove them even while verifiers are present")
+    sub.add_argument("--force", action="store_true", help="stop present verifiers on the cleaned track(s) and remove worktrees even if dirty")
     sub.add_argument("--all-repos", action="store_true", help="clean panel worktrees across every declared track repository")
     return actions

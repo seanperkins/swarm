@@ -1074,11 +1074,10 @@ class ReviewFixTest(LiveCase):
         self.assertEqual(calls, [["conversations", "clean", "--yes", "conv-abc-123"]])
 
         # Flag injection, whitespace, empty IDs, and `--` in command are refused without spawning.
-        for bad in ("", "   ", "--all", "a b", "bad\nid"):
+        for bad in ("", "   ", "--all", "a b", "bad\nid", "bad/id", "bad*id", "\ud800"):
             self.assertFalse(usage_live.clean_agy_conversation([fake_agy], bad))
         self.assertFalse(usage_live.clean_agy_conversation([fake_agy, "--"], "conv-xyz"))
 
-        # Opt-out env var skips deletion.
         with mock.patch.dict(os.environ, {"THEBEES_KEEP_AGY_CONVERSATIONS": "1"}):
             self.assertFalse(usage_live.clean_agy_conversation([fake_agy], "conv-keep"))
 
@@ -1112,7 +1111,7 @@ class ReviewFixTest(LiveCase):
 
         server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
@@ -1134,20 +1133,25 @@ class ReviewFixTest(LiveCase):
         self.assertEqual(len(received), 2)
         status_box[0] = 200
 
-        # Missing env, non-loopback hosts, invalid addresses, invalid IDs, and opt-out are rejected without connecting.
-        for bad_env in (
-            {},
-            {"ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{port}"},
-            {"ANTIGRAVITY_CSRF_TOKEN": "tok"},
-            {"ANTIGRAVITY_LS_ADDRESS": "example.com:8080", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
-            {"ANTIGRAVITY_LS_ADDRESS": "10.0.0.1:8080", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
-            {"ANTIGRAVITY_LS_ADDRESS": f"https://127.0.0.1:{port}", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
-            {"ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{port}/extra", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
-            {**env, "THEBEES_KEEP_AGY_CONVERSATIONS": "1"},
-        ):
-            self.assertFalse(usage_live.archive_agy_conversation("conv-skip", env=bad_env))
-        for bad_sid in ("", "--all", "a b", "bad\nid"):
-            self.assertFalse(usage_live.archive_agy_conversation(bad_sid, env=env))
+        # Missing env, non-loopback hosts, malformed IPv6, invalid addresses, non-string CSRF, and opt-out never connect.
+        with mock.patch("http.client.HTTPConnection", side_effect=AssertionError("must not open HTTPConnection")):
+            for bad_env in (
+                {},
+                {"ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{port}"},
+                {"ANTIGRAVITY_CSRF_TOKEN": "tok"},
+                {"ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{port}", "ANTIGRAVITY_CSRF_TOKEN": 123},
+                {"ANTIGRAVITY_LS_ADDRESS": "example.com:8080", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+                {"ANTIGRAVITY_LS_ADDRESS": "10.0.0.1:8080", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+                {"ANTIGRAVITY_LS_ADDRESS": "[::1", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+                {"ANTIGRAVITY_LS_ADDRESS": "http://[::1", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+                {"ANTIGRAVITY_LS_ADDRESS": "http://::1:8080", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+                {"ANTIGRAVITY_LS_ADDRESS": f"https://127.0.0.1:{port}", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+                {"ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{port}/extra", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+                {**env, "THEBEES_KEEP_AGY_CONVERSATIONS": "1"},
+            ):
+                self.assertFalse(usage_live.archive_agy_conversation("conv-skip", env=bad_env))
+            for bad_sid in ("", "--all", "a b", "bad\nid", "\ud800"):
+                self.assertFalse(usage_live.archive_agy_conversation(bad_sid, env=env))
         self.assertEqual(len(received), 2)
 
     def test_ask_agy_acp_usage_cleans_ephemeral_session_but_keeps_resumed_session(self):
@@ -1221,6 +1225,10 @@ class ReviewFixTest(LiveCase):
             self.assertEqual(rw.session(), "rw-conv-1")
             self.assertEqual(archived, ["ro-conv-1"])
 
+            # Re-saving the same live session must NOT archive it.
+            rw.save_session("rw-conv-1")
+            self.assertEqual(archived, ["ro-conv-1"])
+
             rw.save_session("rw-conv-2")
             self.assertEqual(rw.session(), "rw-conv-2")
             self.assertEqual(archived, ["ro-conv-1", "rw-conv-1"])
@@ -1246,6 +1254,19 @@ class ReviewFixTest(LiveCase):
             ro2.record_turn(json.dumps({"conversation_id": "ro-fb-1", "status": "SUCCESS", "response": "ok"}), "")
             self.assertEqual(archived_fb, ["ro-fb-1"])
             self.assertEqual(cleaned_fb, ["ro-fb-1"])
+
+
+        # Read-only agy wake 2+ must NOT inject the lost-session catch-up prompt.
+        ro3 = make_worker(writes=False)
+        seen_prompts = []
+        ro3.cold_rotation_reason = lambda *a, **kw: None
+        ro3.read_failover_note = lambda: ""
+        ro3.has_earlier_turns = lambda: True
+        ro3.catch_up_note = lambda msg: f"CATCHUP: {msg}"
+        ro3.memory_note = lambda *a, **kw: "MEM"
+        ro3.invoke = lambda prompt, sid: seen_prompts.append((prompt, sid)) or mock.Mock(returncode=0, stderr="")
+        ro3.run_seat("review this diff")
+        self.assertEqual(seen_prompts, [("review this diff", "")])
 
 
 if __name__ == "__main__":

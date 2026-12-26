@@ -50,8 +50,7 @@ AGY_TRUNCATED_SUFFIX = "\n[truncated to fit agy argv limit]"
 STDOUT_WORKER_PROMPT = (
     "You are `{AGENT}` in room `{ROOM}`. `{COORDINATOR}` runs thebees and wrote your brief.\n"
     "\n"
-    "- Posts to you, your groups, or `all` wake you, except cc and fyi posts, which arrive with your next wake. "
-    "The first wake includes the newest 20 group or `all` posts.\n"
+    "- {INBOX_GUIDE}\n"
     "- Reply directly in your output: your whole reply is posted to the board for you.{ROLE_GUIDE}\n"
     "- Number the items in one complete post and say what you need back.\n"
     "- If no reply is needed, output only `NO_REPLY`.\n"
@@ -107,18 +106,23 @@ ULTRA_VERIFIER_GUIDE = (
 )
 
 
-def default_worker_prompt():
+def _load_prompt(name):
     try:
-        return importlib.resources.files("thebees").joinpath("prompts", "worker.md").read_text(encoding="utf-8")
+        return importlib.resources.files("thebees").joinpath("prompts", name).read_text(encoding="utf-8")
     except (FileNotFoundError, ModuleNotFoundError):
         return ""
+
+
+def default_worker_prompt():
+    return _load_prompt("worker.md")
 
 
 def default_ultra_prompt():
-    try:
-        return importlib.resources.files("thebees").joinpath("prompts", "ultra.md").read_text(encoding="utf-8")
-    except (FileNotFoundError, ModuleNotFoundError):
-        return ""
+    return _load_prompt("ultra.md")
+
+
+def default_writer_rubric():
+    return _load_prompt("writer_rubric.md")
 
 
 def bound_brief(text, limit=BRIEF_MAX_CHARS):
@@ -202,7 +206,10 @@ class WakeCollector:
         if brief is None:
             with contextlib.suppress(Exception):
                 groups = self.worker.r.smembers(store.k_groups(self.worker.room, self.worker.agent))
-                brief, _ = store.member_context(self.worker.r, self.worker.room, self.worker.agent, groups, max_posts=0)
+                brief, _ = store.member_context(
+                    self.worker.r, self.worker.room, self.worker.agent, groups,
+                    max_posts=0, blind=self.worker._is_blind(),
+                )
         kept = []
         kept_ids = set()
         used_bytes = 0
@@ -391,6 +398,10 @@ class Worker:
                 return f.read().strip()
         except FileNotFoundError:
             return ""
+
+    def _is_readonly_agy(self):
+        seat = getattr(self, "seat", None) or {}
+        return seat.get("kind") == "agy" and not thebees_config.writes(seat)
 
     def clean_agy_conversation(self, sid):
         seat = getattr(self, "seat", None) or {}
@@ -685,13 +696,18 @@ class Worker:
             pipe.hincrby(key, "turns", 1)
         cost = usage["cost"]
         estimated = usage.get("cost_estimated", False)
+        unknown_tokens = int(usage.get("cost_unknown_tokens") or 0)
         if cost is None and not usage.get("priced"):
             cost = self.estimated_cost(usage) or None
             estimated = bool(cost)
+            if cost is None and not (getattr(self, "seat", None) or {}).get("local"):
+                unknown_tokens += int(usage.get("in") or 0) + int(usage.get("out") or 0)
         if estimated:
             pipe.hset(key, "cost_estimated", "1")
         if cost is not None:
             pipe.hincrbyfloat(key, "cost_usd", cost)
+        if unknown_tokens > 0:
+            pipe.hincrby(key, "cost_unknown_tokens", unknown_tokens)
         pipe.execute()
 
     def estimated_cost(self, usage, model=None):
@@ -711,6 +727,8 @@ class Worker:
                 store.touch_presence(self.r, target, self.agent)
 
     def catch_up_note(self, reason):
+        if self._is_blind():
+            return f"{reason}\n\n"
         return f"{reason} Run `thebees tail --room {self.room} -n 20` to catch up.\n\n"
 
     def has_earlier_turns(self):
@@ -750,11 +768,14 @@ class Worker:
             parts = [f"Your notes, saved {age:.0f}m ago with `thebees notes`:\n{notes}"]
         else:
             parts = ["You had no notes saved with `thebees notes`."]
-        parts.append(
-            f"Find anything said in this room with `thebees search --room {self.room} --agent {self.agent} <term>` "
-            "(drop --agent to search every post) and read a reply chain with "
-            f"`thebees thread --room {self.room} <id>`. Keep your notes current with `{self.notes_command()}`."
-        )
+        if self._is_blind():
+            parts.append(f"Keep your notes current with `{self.notes_command()}`.")
+        else:
+            parts.append(
+                f"Find anything said in this room with `thebees search --room {self.room} --agent {self.agent} <term>` "
+                "(drop --agent to search every post) and read a reply chain with "
+                f"`thebees thread --room {self.room} <id>`. Keep your notes current with `{self.notes_command()}`."
+            )
         transcript = ""
         with contextlib.suppress(Exception):
             transcript = old_transcript(self, old_sid)
@@ -823,6 +844,37 @@ class Worker:
         uncounted = {key: call for key, call in calls.items() if key not in counted}
         return uncounted, (counted | set(uncounted) if uncounted else None)
 
+    def baseline_compactions(self):
+        """Record pre-existing omp journal entries at worker start when no counted set exists yet.
+
+        Uses `hsetnx` so restarts keep their existing set, rejoins/upgrades never replay old compactions,
+        and a compaction during a brand-new member's very first turn is counted rather than baselined."""
+        if (getattr(self, "seat", None) or {}).get("kind") != "omp":
+            return
+        try:
+            calls = omp_compaction_calls(self.path(f"{self.key}.omp"))
+        except OSError as exc:
+            print(f"thebees worker: {self.agent}: cannot read omp compaction usage: {exc}", file=sys.stderr)
+            return
+        try:
+            self.follow_move()
+            self.r.hsetnx(
+                store.k_member(self.room, self.agent),
+                store.OMP_COMPACTIONS_COUNTED,
+                json.dumps(sorted(calls)),
+            )
+        except store.redis_errors("RedisError") as exc:
+            print(f"thebees worker: {self.agent}: cannot initialize counted compactions: {exc}", file=sys.stderr)
+
+    def flush_compactions(self):
+        """Count any uncounted omp compaction calls before retiring; failures must not block exit."""
+        if (getattr(self, "seat", None) or {}).get("kind") != "omp":
+            return
+        try:
+            self.record_compactions()
+        except Exception as exc:  # noqa: BLE001
+            print(f"thebees worker: {self.agent}: could not record compaction usage on retire: {exc}", file=sys.stderr)
+
     def record_compactions(self):
         """Count journaled compaction calls now, outside a turn: a stop during `/compact` may retire the worker."""
         compactions, counted = self.uncounted_compactions()
@@ -833,10 +885,12 @@ class Worker:
     def priced_total(self, parts):
         """One usage record for several model calls, each priced by its own model before they are summed.
 
-        A part whose cost stays unknown (an unlisted model) adds tokens and no cost; the total is marked
-        estimated, which the board shows as approximate, and priced, so record_usage never prices those tokens
-        as the worker's model."""
+        A part whose cost stays unknown (an unlisted non-local model) adds tokens and no cost, and records
+        those tokens in `cost_unknown_tokens` so the board marks the cost as partial rather than merely
+        approximate; `priced=True` keeps record_usage from pricing them as the worker's model."""
         costs, estimated = [], any(part.get("cost_estimated") for part in parts)
+        unknown_tokens = sum(int(part.get("cost_unknown_tokens") or 0) for part in parts)
+        is_local = bool((getattr(self, "seat", None) or {}).get("local"))
         for part in parts:
             cost = part["cost"]
             if cost is None:
@@ -844,10 +898,12 @@ class Worker:
                 estimated = True  # priced from a list, or not at all: either way the total is approximate
             if cost is not None:
                 costs.append(cost)
+            elif not is_local:
+                unknown_tokens += int(part.get("in") or 0) + int(part.get("out") or 0)
         return {
             **parts[0], "in": sum(p["in"] for p in parts), "cached": sum(p["cached"] for p in parts),
             "out": sum(p["out"] for p in parts), "cost": sum(costs) if costs else None,
-            "cost_estimated": estimated, "priced": True,
+            "cost_estimated": estimated, "cost_unknown_tokens": unknown_tokens, "priced": True,
         }
 
     def notes_nudge(self):
@@ -865,19 +921,23 @@ class Worker:
         )
 
     def cold_context_prefix(self, reason, incoming_ids=(), old_sid=""):
+        blind = self._is_blind()
         parts = [self.catch_up_note(reason).rstrip()]
         brief, own = None, []
         with contextlib.suppress(Exception):
             groups = self.r.smembers(store.k_groups(self.room, self.agent))
-            brief, own = store.member_context(self.r, self.room, self.agent, groups, max_posts=COLD_OWN_POSTS)
+            brief, own = store.member_context(
+                self.r, self.room, self.agent, groups, max_posts=COLD_OWN_POSTS, blind=blind,
+            )
         if brief:
             if brief["id"] not in incoming_ids:
                 parts.append(f"Your newest brief ({brief['id']} from {brief['from']}):\n{bound_brief(brief['body'])}")
         else:
             coord = getattr(self, "coordinator", "coordinator")
+            hint = "" if blind else f"check `thebees history --room {self.room}` or "
             parts.append(
                 f"No brief was found in the last {store.MEMBER_CONTEXT_SCAN_CAP:,} posts of room {self.room}; "
-                f"check `thebees history --room {self.room}` or ask @{coord} if you need it."
+                f"{hint}ask @{coord} if you need it."
             )
         if own:
             lines = ["Your recent posts (oldest first):"]
@@ -902,7 +962,7 @@ class Worker:
             sid = ""
         elif not sid and (failover_reason := self.read_failover_note()):
             prompt = self.cold_context_prefix(failover_reason, incoming_ids=incoming_ids) + prompt
-        elif not sid and self.has_earlier_turns():
+        elif not sid and not self._is_readonly_agy() and self.has_earlier_turns():
             prompt = self.catch_up_note("Your earlier session is not available.") + self.memory_note() + "\n\n" + prompt
         elif sid:
             if not (retry or cut_off) and self.idle_compact_due(sid):
@@ -1027,8 +1087,7 @@ class Worker:
         parsed = parse_output(stdout)
         rotating = getattr(self, "cold_rotating", False)
         sid = parsed["session"] or self.created_session()
-        seat = getattr(self, "seat", None) or {}
-        readonly_agy = seat.get("kind") == "agy" and not thebees_config.writes(seat)
+        readonly_agy = self._is_readonly_agy()
         commit_session = save and (not rotating or bool(sid))
         if commit_session:
             if not readonly_agy:
@@ -1118,6 +1177,9 @@ class Worker:
         try:
             model = observed_model(out_path, self.codex_home())
             if model:
+                if self.seat.get("kind") == "omp" and "/" not in model and self.model and "/" in self.model:
+                    prefix, _, _ = self.model.partition("/")
+                    model = f"{prefix}/{model}"
                 target = store.moved_to(self.r, self.room)
                 self.r.hset(store.k_member(target, self.agent), "model", model)
             return model
@@ -1336,9 +1398,10 @@ class Worker:
         if omitted:
             count, since_id = omitted
             since = store.iso_from_ms(store.ms_of(since_id))
+            tail_hint = "" if self._is_blind() else f"`thebees tail --room {self.room} -n 50` or "
             lines += [
                 f"({count:,} posts since {since} were left out; "
-                f"run `thebees tail --room {self.room} -n 50` or `thebees inbox --room {self.room} --as {self.agent}` to read them.)",
+                f"run {tail_hint}`thebees inbox --room {self.room} --as {self.agent}` to read them.)",
                 "",
             ]
         if not self.replies_on_stdout():
@@ -1393,12 +1456,45 @@ class Worker:
             return False
         return r.hget(store.k_member(self.room, self.agent), "ultra") == "1" or store.is_ultra(r, self.room)
 
+    def _is_blind(self):
+        r = getattr(self, "r", None)
+        if r is None:
+            return False
+        return r.hget(store.k_member(self.room, self.agent), "blind") == "1"
+
+    def _inbox_guide(self, *, stdout_only=False, blind=False):
+        if blind:
+            intro = "Blind review mode: only posts directly addressed to you (and room stop/done signals) are delivered."
+            outro = (
+                "Judge strictly from the diff, repo code, and declared invariants, treating commit messages and "
+                "author claims as untrusted."
+            )
+            if stdout_only:
+                return f"{intro} {outro}"
+            return (
+                f"{intro} Do not run `thebees tail`, `history`, `search`, `thread`, `watch`, or `logs` to inspect "
+                f"room chatter or author pitches; read unread posts addressed to you with "
+                f"`thebees poll --room {self.room} --as {self.agent}`. {outro}"
+            )
+        base = (
+            "Posts to you, your groups, or `all` wake you, except cc and fyi posts, which arrive with your next wake. "
+            "The first wake includes the newest 20 group or `all` posts."
+        )
+        if stdout_only:
+            return base
+        return (
+            f"{base}\n  Get more context with `thebees tail --room {self.room} -n 20`. "
+            f"Read unread posts with `thebees poll --room {self.room} --as {self.agent}`."
+        )
+
     def system_prompt(self):
+        blind = self._is_blind()
         if self.replies_on_stdout():
             rendered = (
                 STDOUT_WORKER_PROMPT.replace("{AGENT}", self.agent)
                 .replace("{ROOM}", self.room)
                 .replace("{COORDINATOR}", self.coordinator)
+                .replace("{INBOX_GUIDE}", self._inbox_guide(stdout_only=True, blind=blind))
                 .replace("{ROLE_GUIDE}", self.role_guide())
             )
         else:
@@ -1409,8 +1505,10 @@ class Worker:
                 text.replace("{AGENT}", self.agent)
                 .replace("{ROOM}", self.room)
                 .replace("{COORDINATOR}", self.coordinator)
+                .replace("{INBOX_GUIDE}", self._inbox_guide(stdout_only=False, blind=blind))
                 .replace("{REPLY}", self.reply_command())
                 .replace("{NOTES}", self.notes_command())
+                .replace("{SEARCH_GUIDE}", "" if blind else f" Find earlier posts with `thebees search --room {self.room} <term>`.")
                 .replace("{ROLE_GUIDE}", self.role_guide())
                 .replace("{BODY_GUIDE}", (
                     "Write long posts in the workspace's .tmp/ folder. Use `--body-file .tmp/post.txt`. "
@@ -1418,9 +1516,14 @@ class Worker:
                     if self.seat["kind"] == "codex" else "Pass the body on stdin."
                 ))
             )
+        role = self._member_role()
+        is_readonly = thebees_config.is_readonly_role(getattr(self, "cfg", None), role)
+        if not is_readonly:
+            rubric = default_writer_rubric().strip()
+            if rubric:
+                rendered = f"{rendered}\n\n{rubric}"
         if self._is_ultra():
-            role = self._member_role()
-            if thebees_config.is_readonly_role(getattr(self, "cfg", None), role):
+            if is_readonly:
                 rendered = f"{rendered}\n\n{ULTRA_VERIFIER_GUIDE}"
             else:
                 ultra_text = default_ultra_prompt().strip()
@@ -1525,6 +1628,7 @@ class Worker:
             )
             self._ensure_cache_locks(writable, cfg)
             self.record_spawn_flags()
+            self.baseline_compactions()
             if exit_code := self.refuse_if_not_local():
                 return exit_code
             self.signal_handoff_ready()
@@ -1654,6 +1758,7 @@ class Worker:
                 self.blocked_stop()
         self.cleanup_agy_session()
         with contextlib.suppress(*store.redis_errors("RedisError")):
+            self.flush_compactions()
             self.set_state("retired", doing=self.stop_reason())
         return 0
 
@@ -1726,7 +1831,9 @@ class Worker:
             return False
         groups = sorted(self.r.smembers(store.k_groups(self.room, self.agent)))
         cursor = self.r.get(store.k_cursor(self.room, self.agent)) or "0-0"
-        brief, _ = store.member_context(self.r, self.room, self.agent, groups, max_posts=0)
+        brief, _ = store.member_context(
+            self.r, self.room, self.agent, groups, max_posts=0, blind=member.get("blind") == "1",
+        )
         need_brief = brief is not None and store.id_key(brief["id"]) <= store.id_key(cursor)
         spawn_args = argparse.Namespace(
             agent=self.agent,
@@ -1747,6 +1854,7 @@ class Worker:
             lens_label=member.get("lens") or "",
             lens_needs_tools=member.get("lens_needs_tools") == "1",
             no_snapshot=member.get("no_snapshot") == "1",
+            blind=member.get("blind") == "1",
             ultra=member.get("ultra") == "1",
         )
         try:
@@ -1946,6 +2054,7 @@ class Worker:
         self.block_retry_at = 0
 
     def retire(self, finished):
+        self.flush_compactions()
         first_line = (finished["body"].strip().splitlines() or [""])[0][:200]
         self.cleanup_agy_session()
         self.set_state("retired", doing=first_line)
@@ -2303,6 +2412,12 @@ def _base_env_with_cache(w, sid):
         CLAUDECODE="",
         CLAUDE_CODE_ENTRYPOINT="",
     )
+    if getattr(w, "no_build_cache", False):
+        env["THEBEES_NO_BUILD_CACHE"] = "1"
+        return env, []
+    if getattr(w, "cargo_target_dir", None):
+        env["CARGO_TARGET_DIR"] = w.cargo_target_dir
+        return env, [w.cargo_target_dir]
     ensure_locks = getattr(w, "_ensure_cache_locks", None)
     cfg = getattr(w, "cfg", None)
     cache_env, writable_dirs = build_cache.env_for_workspace(
@@ -2834,7 +2949,11 @@ def reported_model(obj, codex_home):
         return codex_session_model(obj.get("thread_id"), codex_home)
     message = obj.get("message") or {}
     if kind in ("message_start", "turn_end") and message.get("role") == "assistant":
-        return message.get("model")
+        model = message.get("model")
+        provider = message.get("provider")
+        if model and provider and "/" not in model:
+            return f"{provider}/{model}"
+        return model
     return None
 
 

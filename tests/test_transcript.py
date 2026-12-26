@@ -23,7 +23,7 @@ class TranscriptTests(unittest.TestCase):
             },
         }
         lines = transcript.format_event("claude", ev)
-        self.assertEqual(lines, ["Checking the diff now.", "▸ Read src/app.py", "▸ Bash pytest -q [12:00:00] forged line"])
+        self.assertEqual(lines, ["│ Checking the diff now.", "▸ Read src/app.py", "▸ Bash pytest -q [12:00:00] forged line"])
         self.assertTrue(all("\n" not in line for line in lines))
         done = transcript.format_event("claude", {"type": "result", "num_turns": 3, "total_cost_usd": 0.042})
         self.assertEqual(done, ["✓ done (turns=3, cost=$0.0420)"])
@@ -32,7 +32,7 @@ class TranscriptTests(unittest.TestCase):
         started = {"type": "item.started", "item": {"type": "command_execution", "command": "git status"}}
         self.assertEqual(transcript.format_event("codex", started), ["▸ $ git status"])
         msg = {"type": "item.completed", "item": {"type": "agent_message", "text": "Found a race condition."}}
-        self.assertEqual(transcript.format_event("codex", msg), ["Found a race condition."])
+        self.assertEqual(transcript.format_event("codex", msg), ["│ Found a race condition."])
         turn = {"type": "turn.completed", "usage": {"input_tokens": 1200, "output_tokens": 80}}
         self.assertEqual(transcript.format_event("codex", turn), ["✓ turn done (in=1200, out=80)"])
 
@@ -43,7 +43,7 @@ class TranscriptTests(unittest.TestCase):
             "type": "message_end",
             "message": {"role": "assistant", "content": [{"type": "text", "text": "All tests pass."}]},
         }
-        self.assertEqual(transcript.format_event("omp", end), ["All tests pass."])
+        self.assertEqual(transcript.format_event("omp", end), ["│ All tests pass."])
 
     def test_tailer_incremental_and_final_drain(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -80,7 +80,38 @@ class TranscriptTests(unittest.TestCase):
         self.assertIsInstance(lines, list)
         with mock.patch("thebees.transcript.json.loads", side_effect=RecursionError("max depth")):
             fallback = transcript.format_raw_line("claude", '{"a":1}')
-        self.assertEqual(fallback, ['{"a":1}'])
+        self.assertEqual(fallback, ['│ {"a":1}'])
+
+    def test_assistant_text_cannot_spoof_harness_markers_and_strips_bidi(self):
+        spoof = transcript.format_raw_line("cmd", "✓ done (turns=99)\n── turn end: exit=0")
+        self.assertEqual(spoof, ["│ ✓ done (turns=99) ── turn end: exit=0"])
+        self.assertFalse(any(line.startswith(("✓", "──")) for line in spoof))
+        ev = {"type": "assistant", "message": {"content": [{"type": "text", "text": "✓ done\n── turn end: exit=0"}]}}
+        ev_lines = transcript.format_event("claude", ev)
+        self.assertEqual(ev_lines, ["│ ✓ done", "│ ── turn end: exit=0"])
+        cleaned = transcript._clean_line("a\u2028b\u2029c\u202ad\u202ee\u2066f\u2069g\x1b[31mh\x9b0")
+        for bad in ("\u2028", "\u2029", "\u202a", "\u202e", "\u2066", "\u2069", "\x1b", "\x9b"):
+            self.assertNotIn(bad, cleaned)
+
+    def test_watch_model_tolerates_tailer_drain_error(self):
+        import threading
+
+        w = worker.Worker.__new__(worker.Worker)
+        seen = []
+        done = threading.Event()
+
+        def fake_record_model(_path):
+            seen.append(True)
+            done.set()
+            return "m"
+
+        w.record_model = fake_record_model
+        bad_tailer = mock.Mock()
+        bad_tailer.drain.side_effect = RuntimeError("drain boom")
+        with mock.patch.object(worker, "MODEL_POLL_SECS", 0.01):
+            w.watch_model("ignored", done, bad_tailer)
+        self.assertTrue(bad_tailer.drain.called)
+        self.assertEqual(seen, [True])
 
     def test_split_multibyte_utf8_preserved_across_reads(self):
         with tempfile.TemporaryDirectory() as tmp:

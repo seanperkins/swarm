@@ -765,7 +765,7 @@ class AgyMeterTest(CliCase):
             modern_calls = [json.loads(line) for line in f]
         self.assertEqual(modern_calls, [["usage", "--json"]])
 
-        # Legacy binary without `agy usage --json` falls back to `-p /usage --output-format json` and cleans its conversation.
+        # Legacy binary (1.1.11-1.5.21) rejects `agy usage --json` on stderr with rc=2, falls back to `-p /usage`, and cleans its conversation.
         legacy_log = os.path.join(self.tmp, "agy-legacy.log")
         legacy_payload = json.dumps({
             "conversation_id": "legacy-usage-conv",
@@ -778,7 +778,7 @@ class AgyMeterTest(CliCase):
         legacy = self.script(
             "agy-legacy",
             f"#!/usr/bin/env python3\nimport json, sys\nopen({legacy_log!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
-            f"if sys.argv[1:3] == ['usage', '--json']:\n    print('unknown command: usage')\n    sys.exit(1)\n"
+            f"if sys.argv[1:3] == ['usage', '--json']:\n    sys.stderr.write('Error: unexpected argument \"usage\"\\n')\n    sys.exit(2)\n"
             f"if sys.argv[1:3] == ['conversations', 'clean']:\n    sys.exit(0)\n"
             f"print({legacy_payload!r})\n",
         )
@@ -795,6 +795,20 @@ class AgyMeterTest(CliCase):
                 ["conversations", "clean", "--yes", "legacy-usage-conv"],
             ],
         )
+
+        # Hung `conversations clean` is bounded to <=2s and never turns a valid quota read into a failure.
+        hung_clean = self.script(
+            "agy-hung-clean",
+            f"#!/usr/bin/env python3\nimport sys, time\n"
+            f"if sys.argv[1:3] == ['usage', '--json']:\n    sys.stderr.write('Error: unexpected argument \"usage\"\\n')\n    sys.exit(2)\n"
+            f"if sys.argv[1:3] == ['conversations', 'clean']:\n    time.sleep(10)\n    sys.exit(0)\n"
+            f"print({legacy_payload!r})\n",
+        )
+        shutil.rmtree(os.path.join(self.state, ".headroom"), ignore_errors=True)
+        self.use(self.config(hung_clean))
+        t0 = time.monotonic()
+        self.assertAlmostEqual(self.seats()["agy"]["score"], 65 - 14 * 3, delta=1)
+        self.assertLess(time.monotonic() - t0, 4.5)
 
     def test_agy_usage_json_preserves_float_precision_and_falls_back_to_quota_for_older_cli(self):
         week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))

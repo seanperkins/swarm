@@ -262,20 +262,20 @@ class ExampleConfigTest(unittest.TestCase):
         band = thebees_config.role_band(self.cfg, "verifier-lite")
         scores = {"claude": 10, "codex": 10, "agy": 10}
         names = {c[3]["model"] for c in thebees_config.candidates(self.cfg, band, scores)}
-        self.assertEqual(names, {"gpt-*-sol", "claude-sonnet-5-5", "gemini-helium-high"})
+        self.assertEqual(names, {"gpt-*-sol", "claude-sonnet-5-6", "gemini-helium-high"})
 
     def test_a_spawn_for_verifier_lite_picks_a_lite_model_when_every_seat_has_room(self):
         for scores in ({"claude": 10, "codex": 10, "agy": 10}, {"claude": 90, "codex": 0, "agy": 50}, {}):
             with self.subTest(scores=scores):
                 picked = thebees_config.choose(self.cfg, "verifier-lite", scores)
-                self.assertIn(picked["model"], ("gpt-*-sol", "claude-sonnet-5-5", "gemini-helium-high"))
+                self.assertIn(picked["model"], ("gpt-*-sol", "claude-sonnet-5-6", "gemini-helium-high"))
 
     def test_it_lists_the_default_models_at_their_api_default_effort(self):
         models = {m["model"]: (m["index"], m["seats"], m.get("effort")) for m in self.cfg["models"]}
         self.assertEqual(models, {
-            "gpt-*-astra": (61, ["codex"], "medium"), "gemini-4-neon-high": (58, ["agy"], None),
-            "claude-opus-5-5": (56, ["claude"], "medium"), "gpt-*-sol": (55, ["codex"], "medium"),
-            "claude-sonnet-5-5": (52, ["claude"], "high"), "gemini-helium-high": (51, ["agy"], None),
+            "gpt-*-astra": (61, ["codex"], "medium"), "claude-opus-5-6": (60, ["claude"], "medium"),
+            "gemini-4-neon-high": (58, ["agy"], None), "gpt-*-sol": (55, ["codex"], "medium"),
+            "claude-sonnet-5-6": (54, ["claude"], "medium"), "gemini-helium-high": (51, ["agy"], None),
             "gpt-*-terra": (38, ["codex"], "medium"), "claude-haiku-5-5": (30, ["claude"], "medium"),
         })
 
@@ -697,8 +697,9 @@ class SeatOutputTest(unittest.TestCase):
             estimated_cost=lambda usage, model=None: 0.5 if model == "m-compact" else None,
             record_usage=record_usage,
         )
-        for name in ("uncounted_compactions", "record_compactions", "priced_total",
-                     "record_turn", "keep_cut_off_turn", "compact_idle_session"):
+        for name in ("uncounted_compactions", "record_compactions", "baseline_compactions",
+                     "flush_compactions", "priced_total", "record_turn", "keep_cut_off_turn",
+                     "compact_idle_session"):
             setattr(w, name, functools.partial(getattr(worker.Worker, name), w))
         os.makedirs(os.path.join(tmp, "k.omp"))
         return w
@@ -737,8 +738,10 @@ class SeatOutputTest(unittest.TestCase):
         self.assertEqual((first["in"], first["cached"], first["out"]), (1000 + 30465 + 2314 + 500, 5000, 200 + 2382 + 70))
         self.assertEqual(first["cost"], 1.25)
         self.assertTrue(first["cost_estimated"])
+        self.assertEqual(first["cost_unknown_tokens"], 500)
         self.assertTrue(first["priced"], "record_usage must not price the unlisted call's tokens as the worker's model")
         self.assertEqual((second["in"], second["cost"]), (1000, 0.25), "counted calls are never counted again")
+        self.assertEqual(second.get("cost_unknown_tokens", 0), 0)
 
     def test_a_failed_usage_write_leaves_compaction_calls_for_the_next_turn(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -776,6 +779,32 @@ class SeatOutputTest(unittest.TestCase):
         self.assertEqual((stop["in"], stop["out"], stop["cost"]), (30465, 2382, 0.5))
         self.assertFalse(stop_counts_turn)
         self.assertEqual(turn["in"], 1000)
+
+    def test_baseline_compactions_counts_first_turn_without_replaying_pre_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = []
+            w = self.compaction_worker(tmp, recorded)
+            del w.member[store.OMP_COMPACTIONS_COUNTED]
+            w.r.hsetnx = lambda _key, field, value: (
+                0 if field in w.member else (w.member.__setitem__(field, value) or 1)
+            )
+            self.journal(tmp, "a.jsonl", self.COMPACTION[0])
+            w.baseline_compactions()
+            self.journal(tmp, "a.jsonl", self.COMPACTION[1])
+            w.record_turn(self.TURN, "sid-1")
+        self.assertEqual([usage["in"] for usage, _ in recorded], [1000 + 2314])
+
+    def test_retire_flushes_uncounted_compactions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = []
+            w = self.compaction_worker(tmp, recorded)
+            states = []
+            w.set_state = lambda state, doing="": states.append((state, doing))
+            self.journal(tmp, "a.jsonl", self.COMPACTION[0])
+            rc = worker.Worker.retire(w, {"body": "shutting down"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(states, [("retired", "shutting down")])
+        self.assertEqual([(u["in"], c) for u, c in recorded], [(30465, False)])
 
     def test_a_member_without_a_counted_set_takes_the_journal_as_its_baseline(self):
         with tempfile.TemporaryDirectory() as tmp:

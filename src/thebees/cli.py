@@ -748,6 +748,33 @@ def cmd_title(r, args):
     return 0
 
 
+def cmd_goal(r, args):
+    text = getattr(args, "text", None)
+    subtitle = getattr(args, "subtitle", None)
+    clear = bool(getattr(args, "clear", False))
+    if clear and (text is not None or subtitle is not None):
+        sys.stderr.write("thebees goal: --clear cannot be combined with goal text or --subtitle\n")
+        return 2
+    if clear or text is not None or subtitle is not None:
+        from thebees import spawn
+        if (refused := spawn.refuse_if_worker("goal")) is not None:
+            return refused
+        store.set_goal(r, args.room, goal=text, subtitle=subtitle, clear=clear)
+    goal, sub = store.get_goal(r, args.room)
+    if args.json:
+        print(json.dumps({"room": args.room, "goal": goal, "subtitle": sub}))
+        return 0
+    if goal and sub:
+        print(f"{store.terminal_line(goal)} — {store.terminal_line(sub)}")
+    elif goal:
+        print(store.terminal_line(goal))
+    elif sub:
+        print(store.terminal_line(sub))
+    else:
+        print(f"room {store.terminal_line(args.room)}: no goal set")
+    return 0
+
+
 def cmd_ultra(r, args):
     mode = getattr(args, "mode", None)
     if mode is not None:
@@ -862,6 +889,8 @@ def cmd_stats(r, args):
     roster = store.list_roster(r, args.room)
     seats = wakeups.seats_from_roster(roster)
     seats += [wakeups.Seat(a) for a in sorted({p["from"] for p in posts} - {s.agent for s in seats})]
+    for seat in seats:
+        seat.blind = r.hget(store.k_member(args.room, seat.agent), "blind") == "1"
     counts = wakeups.count_room(posts, seats)
     rows = {
         agent: {"posts": c.posts, "bytes": c.bytes, "acks": c.acks, "deliveries": c.deliveries, "wakes": c.wakes,
@@ -1570,6 +1599,10 @@ def build_parser():
     options.add_argument("--tokens-out", type=int, default=0)
     options.add_argument("--cost", type=float, help="USD for this turn, when reported")
     command("title", "print or set the room title").add_argument("text", nargs="?")
+    options = command("goal", "print or set the room overview goal headline and optional subtitle")
+    options.add_argument("text", nargs="?", help="short bold goal headline shown in the board Overview")
+    options.add_argument("--subtitle", help="optional one-line summary shown beside the goal headline")
+    options.add_argument("--clear", action="store_true", help="clear the room goal and subtitle")
     options = command("roster", "list members with role, model, state, groups and presence")
     options.add_argument("--archive", type=store.archive_id, help="read an archived room (<room>:<epoch-ms>)")
 
@@ -1603,6 +1636,10 @@ def build_parser():
     options.add_argument(
         "--no-snapshot", action="store_true",
         help="skip git workspace snapshot on read-only prompt seats (e.g. plan review)",
+    )
+    options.add_argument(
+        "--blind", action="store_true",
+        help="withhold group and `all` room chatter from this member (auto-enabled by panel spawn)",
     )
     options.add_argument("--track", help="title of the track this member works on; the hive draws one cell per track")
     options.add_argument("--group", action="append", type=store.ident)
@@ -1714,6 +1751,11 @@ def build_parser():
         "--link-skills", action="store_true", help="symlink the bundled skills into your harness skills directories"
     )
     options.add_argument("--codex-rule", action="store_true", help="allow thebees room commands outside the Codex sandbox")
+    options.add_argument(
+        "--queens-hooks",
+        action="store_true",
+        help="install Queens auto-notification hooks (Claude, agy) and OMP push extension",
+    )
     options = command(
         "selfupdate", "pull the latest commits from git and rebuild thebees (no Redis needed)", aliases=("self-update",),
     )
@@ -1749,6 +1791,7 @@ DISPATCH = {
     "verify": cmd_verify,
     "verdicts": cmd_verdicts,
     "title": cmd_title,
+    "goal": cmd_goal,
     "ultra": cmd_ultra,
     "roster": cmd_roster,
     "local": lambda r, args: _lazy("local").cmd_local(r, args),
@@ -1797,8 +1840,53 @@ def _uses_room(args):
     return True
 
 
+BLIND_BLOCKED_CMDS = ("tail", "history", "search", "thread", "watch", "logs", "log", "board", "view")
+
+
+def _blind_candidate_rooms(r, args):
+    rooms = []
+    archive = getattr(args, "archive", None)
+    archive_room = archive.rsplit(":", 1)[0] if isinstance(archive, str) and ":" in archive else None
+    for candidate in (getattr(args, "room", None), archive_room, store.env_room()):
+        if candidate and candidate not in rooms:
+            rooms.append(candidate)
+            moved = store.moved_to(r, candidate)
+            if moved and moved not in rooms:
+                rooms.append(moved)
+    return rooms
+
+
+def _refuse_if_blind(r, args):
+    worker_agent = args.worker_agent
+    if not worker_agent:
+        return None
+    if any(r.hget(store.k_member(room, worker_agent), "blind") == "1" for room in _blind_candidate_rooms(r, args)):
+        print(
+            f"thebees {args.cmd}: {worker_agent} is in blind review mode and cannot read room chatter; "
+            "use `thebees poll` for posts addressed to you",
+            file=sys.stderr,
+        )
+        return 2
+    return None
+
+
+def _refuse_pre_connect_if_blind(args):
+    if not args.worker_agent or args.cmd not in BLIND_BLOCKED_CMDS:
+        return None
+    try:
+        r = store.connect(args.url)
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"thebees {args.cmd}: cannot reach Redis at {args.url}: {exc}",
+            file=sys.stderr,
+        )
+        return 3
+    return _refuse_if_blind(r, args)
+
+
 def _worker_scope_error(args):
-    if args.worker_agent is None or args.cmd not in _lazy("codex_rule").VERBS:
+    scoped = (*_lazy("codex_rule").VERBS, "inbox")
+    if args.worker_agent is None or args.cmd not in scoped:
         return None
     if not args.room_given and not os.environ.get("THEBEES_ROOM"):
         return "workers need --room or THEBEES_ROOM"
@@ -1809,7 +1897,11 @@ def _worker_scope_error(args):
 
 
 def main(argv=None):
-    argv, tail = split_tail_command(list(sys.argv[1:] if argv is None else argv))
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "climb":
+        from thebees import climb_cmd
+        return climb_cmd.dispatch(raw_argv[1:])
+    argv, tail = split_tail_command(raw_argv)
     args = build_parser().parse_args(argv)
     args.tail = tail
     if args.cmd == "headroom" and args.action == "tee":
@@ -1863,6 +1955,8 @@ def main(argv=None):
     if args.cmd == "unblock":
         return cmd_unblock(args)
     if args.cmd in ("logs", "log"):
+        if (refused := _refuse_pre_connect_if_blind(args)) is not None:
+            return refused
         return cmd_logs(args)
     if args.cmd == "init":
         from thebees import setup
@@ -1886,6 +1980,8 @@ def main(argv=None):
         from thebees import worker
         return worker.run_worker(args)
     if args.cmd in ("board", "view"):
+        if (refused := _refuse_pre_connect_if_blind(args)) is not None:
+            return refused
         from thebees import board
         return board.run_board(args)
 
@@ -1897,6 +1993,8 @@ def main(argv=None):
         return 3
     if _uses_room(args) and args.cmd not in ROOM_SCOPED_ADMIN:
         _follow_move(r, args)
+    if args.cmd in BLIND_BLOCKED_CMDS and (refused := _refuse_if_blind(r, args)) is not None:
+        return refused
     return DISPATCH[args.cmd](r, args)
 
 

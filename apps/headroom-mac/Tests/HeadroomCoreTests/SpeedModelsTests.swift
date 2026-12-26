@@ -174,6 +174,112 @@ struct SpeedModelsTests {
         #expect(byTtft.last == "gemini-4-neon-high")
     }
 
+    @Test("topModels promotes newly active models over stale high-total ones without letting tiny samples win")
+    func topModelsFavorsRecentDailyDrivers() {
+        func dailyModel(_ harness: String, _ name: String, rate: Double, days: [(String, Int)]) -> ModelSpeedSummary {
+            let rows = days.map { day, steps in
+                SpeedDailyRow(day: day, metrics: SpeedRateMetrics(steps: steps, decodeTokS: rate, method: .ols, ttftSec: 2.0))
+            }
+            return ModelSpeedSummary(
+                harness: harness,
+                model: name,
+                overall: SpeedRateMetrics(steps: rows.reduce(0) { $0 + $1.metrics.steps }, decodeTokS: rate, method: .ols, ttftSec: 2.0),
+                latestDay: days.map(\.0).max(),
+                latestDecodeTokS: rate,
+                daily: rows
+            )
+        }
+
+        // Legacy model ran heavily 5–9 days ago then stopped; new model started 3 days ago with steady usage.
+        let snap = SpeedSnapshot(
+            sinceDay: "2026-12-09",
+            totalSteps: 20_000,
+            models: [
+                dailyModel("codex", "gpt-old-stale", rate: 50, days: [
+                    ("2026-12-09", 2_000), ("2026-12-10", 2_000), ("2026-12-11", 2_000), ("2026-12-12", 2_000), ("2026-12-13", 2_000),
+                ]),
+                dailyModel("agy", "gemini-new-driver", rate: 410, days: [
+                    ("2026-12-16", 600), ("2026-12-17", 650), ("2026-12-18", 700),
+                ]),
+                dailyModel("agy", "gemini-tiny-probe", rate: 500, days: [
+                    ("2026-12-18", 25),
+                ]),
+                dailyModel("claude", "claude-steady", rate: 135, days: [
+                    ("2026-12-12", 500), ("2026-12-13", 500), ("2026-12-14", 500), ("2026-12-15", 500),
+                    ("2026-12-16", 500), ("2026-12-17", 500), ("2026-12-18", 500),
+                ]),
+                dailyModel("omp", "deepseek-no-daily", rate: 300, days: []),
+            ],
+            collectedAt: 100
+        )
+
+        let top = snap.topModels(limit: 2)
+        // New daily driver + steady daily driver beat both the stale 10k-step model and the 25-step probe;
+        // output stays ordered fastest-first.
+        #expect(top.map(\.model) == ["gemini-new-driver", "claude-steady"])
+    }
+
+    @Test("topModels reserves one slot for a newly appeared model on day 1 without letting multiple new variants crowd out incumbents")
+    func topModelsReservesOneSlotForNewModel() {
+        func dailyModel(_ harness: String, _ name: String, rate: Double, days: [(String, Int)]) -> ModelSpeedSummary {
+            let rows = days.map { day, steps in
+                SpeedDailyRow(day: day, metrics: SpeedRateMetrics(steps: steps, decodeTokS: rate, method: .ols, ttftSec: 2.0))
+            }
+            return ModelSpeedSummary(
+                harness: harness,
+                model: name,
+                overall: SpeedRateMetrics(steps: rows.reduce(0) { $0 + $1.metrics.steps }, decodeTokS: rate, method: .ols, ttftSec: 2.0),
+                latestDay: days.map(\.0).max(),
+                latestDecodeTokS: rate,
+                daily: rows
+            )
+        }
+
+        let snap = SpeedSnapshot(
+            sinceDay: "2026-12-12",
+            totalSteps: 10_000,
+            models: [
+                dailyModel("agy", "incumbent-1", rate: 200, days: [("2026-12-12", 1_000), ("2026-12-17", 1_000), ("2026-12-18", 1_000)]),
+                dailyModel("claude", "incumbent-2", rate: 150, days: [("2026-12-12", 900), ("2026-12-17", 900), ("2026-12-18", 900)]),
+                dailyModel("codex", "incumbent-3", rate: 60, days: [("2026-12-12", 800), ("2026-12-17", 800), ("2026-12-18", 800)]),
+                dailyModel("agy", "helium-high", rate: 435, days: [("2026-12-18", 300)]),
+                dailyModel("agy", "helium-medium", rate: 415, days: [("2026-12-18", 180)]),
+                dailyModel("agy", "tiny-probe", rate: 500, days: [("2026-12-18", 20)]),
+            ],
+            collectedAt: 100
+        )
+
+        // Only the highest-pace new model (`helium-high`) gets the reserved slot; `helium-medium` and `tiny-probe` do not.
+        #expect(snap.topModels(limit: 3).map(\.model) == ["helium-high", "incumbent-1", "incumbent-2"])
+    }
+
+    @Test("topModels still returns models when all entries are below the minimum step threshold")
+    func topModelsBelowThresholdFallback() {
+        func model(_ name: String, day: String, steps: Int, rate: Double) -> ModelSpeedSummary {
+            ModelSpeedSummary(
+                harness: "agy",
+                model: name,
+                overall: SpeedRateMetrics(steps: steps, decodeTokS: rate, method: .ols, ttftSec: 2.0),
+                latestDay: day,
+                latestDecodeTokS: rate,
+                daily: [SpeedDailyRow(day: day, metrics: SpeedRateMetrics(steps: steps, decodeTokS: rate, method: .ols, ttftSec: 2.0))]
+            )
+        }
+
+        let snap = SpeedSnapshot(
+            sinceDay: "2026-12-16",
+            totalSteps: 45,
+            models: [
+                model("older-20", day: "2026-12-16", steps: 20, rate: 100),
+                model("newer-15", day: "2026-12-18", steps: 15, rate: 300),
+                model("newer-10", day: "2026-12-18", steps: 10, rate: 200),
+            ],
+            collectedAt: 100
+        )
+
+        #expect(snap.topModels(limit: 2).map(\.model) == ["newer-15", "newer-10"])
+    }
+
     @Test("Formatting helpers handle rates, deltas, TTFT, and step counts")
     func formatting() {
         #expect(SpeedFormatting.rate(294.6) == "295 t/s")

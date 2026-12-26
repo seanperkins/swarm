@@ -41,9 +41,11 @@ SESSION_FIELDS = ("session_kind", "session_dir", "session_file", "session_pid", 
 OMP_COMPACTIONS_COUNTED = "omp_compactions_counted"
 PRIVATE_FIELDS = (
     "replay_floor", "backlog_floor", "auto_seat", "failover_at", "lens_needs_tools", "no_snapshot",
-    "spawn_base", "spawn_coordinator", "worker_pid", "ultra", OMP_COMPACTIONS_COUNTED, *SESSION_FIELDS,
+    "blind", "spawn_base", "spawn_coordinator", "worker_pid", "ultra", OMP_COMPACTIONS_COUNTED, *SESSION_FIELDS,
 )
 ULTRA_MODE_FIELD = "ultra_mode"
+GOAL_FIELD = "goal"
+GOAL_SUBTITLE_FIELD = "goal_subtitle"
 SPAWN_BACKLOG = 20
 BACKLOG_PAGE_SIZE = 100
 MEMBER_CONTEXT_SCAN_CAP = 2000
@@ -736,7 +738,7 @@ def ends_thebees(msg, sender_role):
 
 
 def deliverable(
-    msg, agent, topic=None, reply_to=None, kinds=(), groups=(), replay_floor=None, backlog_floor=None,
+    msg, agent, topic=None, reply_to=None, kinds=(), groups=(), replay_floor=None, backlog_floor=None, *, blind=False,
 ):
     """Whether `agent` should receive this post.
 
@@ -744,10 +746,13 @@ def deliverable(
     match, and `kinds` demands any one of its kinds; a shutdown overrides all four of those rules. A --replay join records `replay_floor`: stop
     signals up to and including that id ended an earlier run and are never delivered. A spawned worker also records
     `backlog_floor`: group and `all` posts up to and including that id are old backlog, and only posts naming it arrive.
+    A blind member (`blind=True`) never receives group or `all` broadcasts except stop signals.
     """
     if not addressed_to(msg["to"], agent, groups):
         return False
     if replay_floor and is_stop(msg) and id_key(msg["id"]) <= id_key(replay_floor):
+        return False
+    if blind and not is_stop(msg) and (not names_agent(msg["to"], agent) or "all" in msg["to"].split(",")):
         return False
     if backlog_floor and id_key(msg["id"]) <= id_key(backlog_floor) and not names_agent(msg["to"], agent):
         return False
@@ -832,7 +837,8 @@ def read_cursor_batch(
     if cursor is None:
         cursor = r.get(k_cursor(room, agent)) or "0-0"
     groups = r.smembers(k_groups(room, agent))
-    replay_floor, backlog_floor = r.hmget(k_member(room, agent), "replay_floor", "backlog_floor")
+    replay_floor, backlog_floor, blind_flag = r.hmget(k_member(room, agent), "replay_floor", "backlog_floor", "blind")
+    blind = blind_flag == "1"
     reply = r.xread({k_stream(room): cursor}, count=count, block=block_ms)
     if not reply:
         return [], None, 0
@@ -844,7 +850,7 @@ def read_cursor_batch(
         post = fields_to_msg(msg_id, fields)
         if deliverable(
             post, agent, topic=topic, reply_to=reply_to, kinds=kinds, groups=groups,
-            replay_floor=replay_floor, backlog_floor=backlog_floor,
+            replay_floor=replay_floor, backlog_floor=backlog_floor, blind=blind,
         ):
             delivered.append(post)
     last_seen = entries[-1][0] if entries else None
@@ -913,7 +919,7 @@ def backlog_floor_for(r, room, agent, groups, keep, head_id):
     return None
 
 
-def member_context(r, room, agent, groups=(), *, max_posts=3, scan_cap=MEMBER_CONTEXT_SCAN_CAP):
+def member_context(r, room, agent, groups=(), *, max_posts=3, scan_cap=MEMBER_CONTEXT_SCAN_CAP, blind=False):
     """(newest brief or None, last `max_posts` own non-system posts oldest-first) via paged, bounded reverse scan."""
     stream = k_stream(room)
     upper = "+"
@@ -932,7 +938,7 @@ def member_context(r, room, agent, groups=(), *, max_posts=3, scan_cap=MEMBER_CO
             if direct_brief is None and post["topic"] == "brief":
                 if names_agent(post["to"], agent):
                     direct_brief = post
-                elif fallback_brief is None and addressed_to(post["to"], agent, groups):
+                elif not blind and fallback_brief is None and addressed_to(post["to"], agent, groups):
                     fallback_brief = post
             if len(own) < max_posts and post["from"] == agent and post["kind"] != "system":
                 own.append(post)
@@ -1910,13 +1916,13 @@ def _carry_pending_posts(r, old, new, aid, roster, snapshot_head, p):
         agent = m["agent"]
         cur = r.get(k_cursor(old, agent, p))
         old_cursors[agent] = cur if cur is not None else snapshot_head
-        floors[agent] = r.hmget(archive_member(aid, agent, p), "replay_floor", "backlog_floor")
+        floors[agent] = r.hmget(archive_member(aid, agent, p), "replay_floor", "backlog_floor", "blind")
 
     def can_deliver(post, agent):
-        replay_floor, backlog_floor = floors[agent]
+        replay_floor, backlog_floor, blind_flag = floors[agent]
         return deliverable(
             post, agent, groups=groups_by_agent[agent],
-            replay_floor=replay_floor, backlog_floor=backlog_floor,
+            replay_floor=replay_floor, backlog_floor=backlog_floor, blind=(blind_flag == "1"),
         )
 
     # Part 1: Pre-roll unread posts (<= snapshot_head) for lagging active members, bounded reverse scan.
@@ -2068,10 +2074,39 @@ def set_ultra(r, room, enabled):
         r.hdel(key, ULTRA_MODE_FIELD)
 
 
+def get_goal(r, room, archive_id=None):
+    key = archive_meta(archive_id) if archive_id else k_meta(room)
+    goal, subtitle = r.hmget(key, GOAL_FIELD, GOAL_SUBTITLE_FIELD)
+    return goal or "", subtitle or ""
+
+
+def set_goal(r, room, goal=None, subtitle=None, *, clear=False):
+    key = k_meta(room)
+    if clear:
+        r.hdel(key, GOAL_FIELD, GOAL_SUBTITLE_FIELD)
+        return
+    if goal is not None:
+        cleaned = goal.strip()
+        if cleaned:
+            r.hset(key, GOAL_FIELD, cleaned)
+        else:
+            r.hdel(key, GOAL_FIELD)
+        if subtitle is None:
+            r.hdel(key, GOAL_SUBTITLE_FIELD)
+    if subtitle is not None:
+        cleaned_sub = subtitle.strip()
+        if cleaned_sub:
+            r.hset(key, GOAL_SUBTITLE_FIELD, cleaned_sub)
+        else:
+            r.hdel(key, GOAL_SUBTITLE_FIELD)
+
+
 def _is_carried_meta_field(field, value):
     if field.startswith(PANEL_STATE_PREFIX) or field.startswith(PANEL_HANDOFF_PREFIX):
         return True
-    return bool(value and field in ("title", "local_mode", ULTRA_MODE_FIELD, "panel_owner"))
+    return bool(value and field in (
+        "title", "local_mode", ULTRA_MODE_FIELD, GOAL_FIELD, GOAL_SUBTITLE_FIELD, "panel_owner",
+    ))
 
 
 def _is_panel_meta_field(field):

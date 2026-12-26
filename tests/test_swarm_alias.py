@@ -373,11 +373,11 @@ class SwarmAliasSelfUpdateE2E(unittest.TestCase):
         def fake_run(cmd, *, cwd=None, timeout=selfupdate.GIT_TIMEOUT, env=None):
             if cmd[:2] == ["git", "ls-remote"]:
                 return subprocess.CompletedProcess(cmd, 0, "2222222222222222222222222222222222222222\trefs/heads/main\n", "")
-            if "thebees.swarm_alias" in cmd:
+            if "thebees.swarm_alias" in cmd or any("thebees.swarm_alias" in part for part in cmd):
                 calls.append(cmd)
                 # -E would load the venv's installed thebees; run this worktree's code under test.
                 env = dict(os.environ, PYTHONPATH=os.pathsep.join((os.path.abspath("src"), os.path.abspath("."))))
-                cmd = [part for part in cmd if part != "-E"]
+                cmd = [part for part in cmd if part not in ("-E", "-s", "-P")]
                 return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
             if "status" in cmd:
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -400,7 +400,52 @@ class SwarmAliasSelfUpdateE2E(unittest.TestCase):
         alias = Path(self.bin, "swarm")
         self.assertIn(f"swarm alias: installed at {alias}", out)
         self.assertIn(f"exec {self.thebees} ", alias.read_text())
-        self.assertEqual(self.calls[0][:3], [sys.executable, "-E", "-m"])
+        self.assertEqual(self.calls[0][0], sys.executable)
+        self.assertIn("-E", self.calls[0])
+        self.assertTrue(any("thebees.swarm_alias" in part for part in self.calls[0]))
+
+    def test_alias_installer_isolation_cases(self):
+        # 1. PYTHONPATH pointing at an old checkout is ignored under -E.
+        old_pkg = os.path.join(self.tmp, "old-site")
+        os.makedirs(os.path.join(old_pkg, "thebees"))
+        Path(old_pkg, "thebees", "__init__.py").write_text("")
+        Path(old_pkg, "thebees", "swarm_alias.py").write_text(
+            "import json\n"
+            "def main(argv=None): print(json.dumps({'status': 'old_pythonpath'}))\n"
+            "if __name__ == '__main__': main()\n"
+        )
+        # 2. Simulate user-site / PYTHONUSERBASE custom site dir.
+        user_base = os.path.join(self.tmp, "userbase")
+        user_site = os.path.join(user_base, "site-packages")
+        os.makedirs(os.path.join(user_site, "thebees"))
+        Path(user_site, "thebees", "__init__.py").write_text("")
+        Path(user_site, "thebees", "swarm_alias.py").write_text(
+            "import json\n"
+            "def main(argv=None): print(json.dumps({'status': 'user_site'}))\n"
+            "if __name__ == '__main__': main()\n"
+        )
+        env = dict(os.environ, PYTHONPATH=old_pkg, PYTHONUSERBASE=user_base)
+        with (
+            mock.patch.object(selfupdate.site, "ENABLE_USER_SITE", True),
+            mock.patch.object(selfupdate.site, "USER_SITE", user_site),
+            mock.patch.dict(os.environ, env, clear=True),
+        ):
+            cmd = selfupdate._alias_installer_cmd(self.thebees)
+            proc = subprocess.run(
+                cmd, cwd=os.path.dirname(sys.executable), env=env,
+                capture_output=True, text=True, timeout=30,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["status"], "user_site")
+
+        # 3. When ENABLE_USER_SITE is False (venv or PYTHONNOUSERSITE=1), -s is passed so user site stays off.
+        with (
+            mock.patch.object(selfupdate.site, "ENABLE_USER_SITE", False),
+            mock.patch.dict(os.environ, {"PYTHONPATH": old_pkg}, clear=True),
+        ):
+            cmd_no_user = selfupdate._alias_installer_cmd(self.thebees)
+        self.assertIn("-E", cmd_no_user)
+        self.assertIn("-s", cmd_no_user)
 
     def test_local_checkout_selfupdate_installs_too(self):
         with mock.patch.object(selfupdate, "_verify_thebees_repo", return_value=None):

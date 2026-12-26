@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import shutil
+import site
 import subprocess
 import sys
 import urllib.parse
@@ -372,8 +373,46 @@ def _fail(message, *, as_json=False, code=1):
     return code
 
 
+def _alias_installer_cmd(executable):
+    """Build an isolated Python argv that loads the freshly installed `thebees.swarm_alias`."""
+    flags = ["-E"]
+    if not site.ENABLE_USER_SITE:
+        flags.append("-s")
+    if sys.version_info >= (3, 11):
+        flags.append("-P")
+    tail = [executable] if executable else []
+    custom_user_site = site.ENABLE_USER_SITE and os.environ.get("PYTHONUSERBASE") and site.USER_SITE
+    if custom_user_site:
+        bootstrap = (
+            "import os, site, sys; "
+            "sys.path[:] = [p for p in sys.path if p not in ('', os.getcwd())]; "
+            "before = list(sys.path); "
+            "site.addsitedir(sys.argv[1]); "
+            "added = [p for p in sys.path if p not in before]; "
+            "sys.path[:] = added + before; "
+            "from thebees.swarm_alias import main; "
+            "main(sys.argv[2:])"
+        )
+        return [sys.executable, *flags, "-c", bootstrap, site.USER_SITE, *tail]
+    if sys.version_info < (3, 11):
+        bootstrap = (
+            "import os, sys; "
+            "sys.path[:] = [p for p in sys.path if p not in ('', os.getcwd())]; "
+            "from thebees.swarm_alias import main; "
+            "main(sys.argv[1:])"
+        )
+        return [sys.executable, *flags, "-c", bootstrap, *tail]
+    return [sys.executable, *flags, "-m", "thebees.swarm_alias", *tail]
+
+
 def _attach_swarm_alias(report):
-    """Install the alias from a fresh, isolated interpreter (-E ignores PYTHONPATH; the cwd is the interpreter's bin directory, which holds no package; the user site stays), so it loads the package just installed."""
+    """Install the alias from a fresh, isolated interpreter so it loads the package just installed.
+
+    `-E` ignores PYTHONPATH; `-s` is added only when user site is disabled in the parent process so
+    real user-site installs stay importable while venvs/PYTHONNOUSERSITE=1 cannot load a stale user
+    package; custom PYTHONUSERBASE installs re-attach only `site.USER_SITE`; `-P` (or sys.path
+    scrubbing on 3.10) keeps cwd out of `sys.path`.
+    """
     from thebees import swarm_alias
     report["swarm_alias"] = None
     if not swarm_alias.migrated():
@@ -381,7 +420,7 @@ def _attach_swarm_alias(report):
     executable = swarm_alias._thebees_executable()
     try:
         result = _run_cmd(
-            [sys.executable, "-E", "-m", "thebees.swarm_alias", *([executable] if executable else [])],
+            _alias_installer_cmd(executable),
             cwd=os.path.dirname(sys.executable), timeout=INSTALL_TIMEOUT, env=_git_env(),
         )
         if result.returncode != 0:

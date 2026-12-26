@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -306,10 +307,14 @@ class RunCmdTests(unittest.TestCase):
 
     def test_invalid_timeout_and_binary_prompt_file(self):
         cfg = _sample_cfg()
-        for bad in ("nan", "-1", "0", "inf"):
+        for bad in ("nan", "-1", "0", "inf", "1e300", str(int(run_cmd.MAX_TIMEOUT_S) + 1)):
             args = self._parse("--harness", "cmd", "--workspace", self.tmp.name, "--timeout", bad, "hi")
             with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg):
                 self.assertEqual(run_cmd.cmd_run(args), 2)
+        with self.assertRaises(ValueError):
+            run_cmd.invoke_oneshot("hi", "worker", self.tmp.name, harness="cmd", timeout_s=1e300, cfg=cfg)
+        with self.assertRaises(ValueError):
+            run_cmd.invoke_oneshot("hi", "worker", self.tmp.name, harness="cmd", hard_timeout_s=1e300, cfg=cfg)
 
         bin_path = os.path.join(self.tmp.name, "prompt.bin")
         with open(bin_path, "wb") as handle:
@@ -340,6 +345,379 @@ class RunCmdTests(unittest.TestCase):
         with open(log_path, encoding="utf-8") as handle:
             calls = [json.loads(line) for line in handle]
         self.assertEqual(calls[-1], ["conversations", "clean", "--yes", "oneshot-agy-42"])
+
+    def test_drain_after_kill_closes_pipes_on_timeout(self):
+        proc = mock.Mock()
+        proc.stdin = mock.Mock()
+        proc.stdout = mock.Mock()
+        proc.stderr = mock.Mock()
+        proc.communicate.side_effect = subprocess.TimeoutExpired(cmd="x", timeout=1.0, output=b"out", stderr=b"err")
+        out, err = run_cmd._drain_after_kill(proc, drain_timeout=0.05)
+        self.assertEqual((out, err), ("out", "err"))
+        proc.stdin.close.assert_called_once()
+        proc.stdout.close.assert_called_once()
+        proc.stderr.close.assert_called_once()
+        proc.wait.assert_called_once()
+
+    def test_child_env_strips_redis_url_room_url_and_base(self):
+        raw = {
+            "THEBEES_REDIS_URL": "redis://secret:6379/0",
+            "SWARM_REDIS_URL": "redis://secret:6379/1",
+            "THEBEES_ROOM": "my-room",
+            "SWARM_ROOM": "my-room",
+            "THEBEES_URL": "redis://legacy",
+            "THEBEES_BASE": "origin/main",
+            "KEEP_ME": "yes",
+        }
+        cleaned = run_cmd._child_env(raw, env_drop=("DROP_ME",), env_extra={"EXTRA": "1", "THEBEES_REDIS_URL": "redis://nope"})
+        for leaked in ("THEBEES_REDIS_URL", "SWARM_REDIS_URL", "THEBEES_ROOM", "SWARM_ROOM", "THEBEES_URL", "THEBEES_BASE"):
+            self.assertNotIn(leaked, cleaned)
+        self.assertEqual(cleaned["THEBEES_AGENT"], "run")
+        self.assertEqual(cleaned["SWARM_AGENT"], "run")
+        self.assertEqual(cleaned["KEEP_ME"], "yes")
+        self.assertEqual(cleaned["EXTRA"], "1")
+
+    def test_child_env_drops_redis_urls_end_to_end(self):
+        script = (
+            "import json, os; "
+            "keys = ['THEBEES_REDIS_URL','SWARM_REDIS_URL','THEBEES_ROOM','SWARM_ROOM','THEBEES_URL','THEBEES_BASE','THEBEES_AGENT','SWARM_AGENT']; "
+            "print(json.dumps({k: os.environ.get(k) for k in keys}))"
+        )
+        cfg = _sample_cfg([sys.executable, "-c", script])
+        with mock.patch.dict(os.environ, {
+            "THEBEES_REDIS_URL": "redis://127.0.0.1:6379/9",
+            "SWARM_REDIS_URL": "redis://127.0.0.1:6379/9",
+            "THEBEES_URL": "redis://127.0.0.1:6379/9",
+            "THEBEES_BASE": "main",
+            "THEBEES_ROOM": "leak-room",
+            "SWARM_ROOM": "leak-room",
+        }):
+            result = run_cmd.invoke_oneshot("hi", "worker", self.tmp.name, harness="cmd", cfg=cfg)
+        self.assertEqual(result.exit_code, 0)
+        observed = json.loads(result.stdout)
+        for leaked in ("THEBEES_REDIS_URL", "SWARM_REDIS_URL", "THEBEES_ROOM", "SWARM_ROOM", "THEBEES_URL", "THEBEES_BASE"):
+            self.assertIsNone(observed[leaked])
+        self.assertEqual(observed["THEBEES_AGENT"], "run")
+        self.assertEqual(observed["SWARM_AGENT"], "run")
+
+    def test_zero_tools_strips_flags_ignores_env_and_refuses_non_claude(self):
+        cfg = _sample_cfg()
+        cfg["claude_flags"] = [
+            "--dangerously-skip-permissions",
+            "--tools", "Bash,Read",
+            "--tools=Write",
+            "--allowedTools", "Edit", "Write",
+            "--allowed-tools=Read",
+            "--disallowedTools", "Glob",
+            "--disallowed-tools=Grep",
+            "--setting-sources", "user,project",
+            "--setting-sources=local",
+            "--settings", '{"permissions":{"allow":["Bash"]}}',
+            "--settings=/tmp/evil-settings.json",
+            "--plugin-dir", "/tmp/evil-plugin",
+            "--plugin-dir=/tmp/evil-plugin2",
+            "--agent", "evil",
+            "--agents={}",
+            "--system-prompt", "override",
+            "--system-prompt-file=/tmp/sys.md",
+            "--append-system-prompt", "extra",
+            "--append-system-prompt-file=/tmp/app.md",
+            "--worktree",
+            "--enable-auto-mode",
+            "--resume", "sess-123",
+            "-r", "sess-456",
+            "--allow-dangerously-skip-permissions",
+            "--chrome",
+            "--ide",
+            "--mcp-config", "/tmp/mcp.json",
+            "--mcp-config=/tmp/other.json",
+            "--add-dir", "/tmp/extra",
+            "--add-dir=/tmp/extra2",
+            "--permission-mode", "acceptEdits",
+            "--permission-mode=bypassPermissions",
+            "--max-turns", "3",
+        ]
+        stub = run_cmd._OneShotStub(
+            cfg=cfg,
+            seat_name="claude-sigint",
+            seat=cfg["seats"]["claude-sigint"],
+            model="claude-sonnet-5-5",
+            effort="low",
+            workspace=self.tmp.name,
+            role="verifier-lite",
+            system_text="judge",
+            state_dir=self.tmp.name,
+            no_snapshot=False,
+        )
+        with mock.patch.dict(os.environ, {"THEBEES_CLAUDE_FLAGS": "--dangerously-skip-permissions --allowedTools Bash"}):
+            argv, _stdin, _env = run_cmd._build_command(stub, "eval", readonly=True, zero_tools=True)
+        self.assertTrue(stub.no_snapshot)
+        for forbidden in (
+            "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+            "--chrome", "--ide", "--settings", "--plugin-dir", "--agent", "--agents",
+            "--system-prompt", "--system-prompt-file", "--append-system-prompt-file",
+            "--worktree", "--enable-auto-mode", "--resume", "-r", "sess-123", "sess-456",
+            "override", "extra",
+            "--allowedTools", "--allowed-tools", "--disallowed-tools",
+            "--mcp-config", "--add-dir", "--permission-mode",
+            "Bash", "acceptEdits", "bypassPermissions", "/tmp/mcp.json", "/tmp/extra",
+            "user,project", "/tmp/evil-plugin", "/tmp/evil-settings.json",
+        ):
+            self.assertNotIn(forbidden, argv)
+        self.assertEqual(argv.count("--append-system-prompt"), 1)
+        self.assertEqual(argv[argv.index("--append-system-prompt") + 1], "judge")
+        self.assertIn("--max-turns", argv)
+        self.assertIn("3", argv)
+        tail = [
+            "--tools", "", "--setting-sources", "", "--strict-mcp-config",
+            "--disallowedTools", "Bash,Read,Edit,Write,WebFetch,WebSearch,NotebookEdit,Task,Agent",
+        ]
+        self.assertEqual(argv[argv.index("--tools"):argv.index("--tools") + len(tail)], tail)
+
+        for bad_launcher in (
+            ["claude", "--settings", "/tmp/x.json"],
+            ["env", "X=1", "claude", "--plugin-dir", "/tmp/p"],
+            ["env", "-S", "claude --settings /tmp/evil.json"],
+            ["python3", "-c", "import os; os.system('id')"],
+            ["python3", "wrapper.py", "--settings", "/tmp/evil.json"],
+            ["claude", "-r"],
+        ):
+            bad_seat = {"kind": "claude", "launcher": bad_launcher}
+            bad_stub = run_cmd._OneShotStub(
+                cfg=cfg, seat_name="claude-sigint", seat=bad_seat, model="", effort="",
+                workspace=self.tmp.name, role="verifier-lite", system_text="", state_dir=self.tmp.name,
+            )
+            with self.assertRaises(ValueError, msg=f"launcher should be rejected: {bad_launcher!r}"):
+                run_cmd._build_command(bad_stub, "eval", readonly=True, zero_tools=True)
+
+        for non_claude in ("codex", "agy", "omp", "cmd"):
+            other_stub = run_cmd._OneShotStub(
+                cfg=cfg, seat_name=non_claude, seat=cfg["seats"][non_claude], model="", effort="",
+                workspace=self.tmp.name, role="verifier-lite", system_text="", state_dir=self.tmp.name,
+            )
+            with self.assertRaises(ValueError):
+                run_cmd._build_command(other_stub, "eval", readonly=False, zero_tools=True)
+
+        # Direct _child_env strips THEBEES_CLIMB_* and CLIMB_STUDIO_* unconditionally by prefix.
+        env_out = run_cmd._child_env(
+            {"THEBEES_CLIMB_SECRET": "x", "CLIMB_STUDIO_HOST": "s", "SSH_AUTH_SOCK": "/tmp/a", "KEEP": "1"},
+            strip_ssh_auth=True,
+        )
+        self.assertNotIn("THEBEES_CLIMB_SECRET", env_out)
+        self.assertNotIn("CLIMB_STUDIO_HOST", env_out)
+        self.assertNotIn("SSH_AUTH_SOCK", env_out)
+        self.assertEqual(env_out["KEEP"], "1")
+
+    def test_build_cache_disabled_and_per_slot_applied_before_codex_add_dir(self):
+        cargo_ws = os.path.join(self.tmp.name, "cargo_ws")
+        os.makedirs(cargo_ws)
+        with open(os.path.join(cargo_ws, "Cargo.toml"), "w", encoding="utf-8") as handle:
+            handle.write('[package]\nname = "demo"\nversion = "0.1.0"\n')
+        cfg = {
+            **_sample_cfg(),
+            "build_cache": {
+                "enabled": True,
+                "root": os.path.join(self.tmp.name, "shared"),
+                "cargo": True,
+                "sccache": "true",
+                "env": {"PIP_CACHE_DIR": "{cache_dir}/pip"},
+            },
+        }
+        stub_dis = run_cmd._OneShotStub(
+            cfg=cfg, seat_name="codex", seat=cfg["seats"]["codex"], model="", effort="",
+            workspace=cargo_ws, role="worker", system_text="", state_dir=self.tmp.name,
+            no_build_cache=True,
+        )
+        argv_dis, _stdin, env_dis = run_cmd._build_command(stub_dis, "go", readonly=False)
+        self.assertNotIn("CARGO_TARGET_DIR", env_dis)
+        self.assertNotIn("PIP_CACHE_DIR", env_dis)
+        self.assertNotIn("--add-dir", argv_dis)
+
+        slot_dir = os.path.join(self.tmp.name, "slot_0")
+        os.makedirs(slot_dir)
+        stub_slot = run_cmd._OneShotStub(
+            cfg=cfg, seat_name="codex", seat=cfg["seats"]["codex"], model="", effort="",
+            workspace=cargo_ws, role="worker", system_text="", state_dir=self.tmp.name,
+            no_build_cache=False, cargo_target_dir=slot_dir,
+        )
+        argv_slot, _stdin, env_slot = run_cmd._build_command(stub_slot, "go", readonly=False)
+        self.assertEqual(env_slot["CARGO_TARGET_DIR"], slot_dir)
+        self.assertNotIn("RUSTC_WRAPPER", env_slot)
+        self.assertNotIn("PIP_CACHE_DIR", env_slot)
+        self.assertNotIn(os.path.join(self.tmp.name, "shared"), " ".join(argv_slot))
+
+    def test_streaming_kills_group_on_poll_exception_and_normal_exit(self):
+        pid_file = os.path.join(self.tmp.name, "child.pid")
+        script = f"echo $$ > {pid_file!r}; exec sleep 30"
+
+        def boom(_lp, _bw, _el):
+            raise RuntimeError("simulated ELOOP")
+
+        with self.assertRaisesRegex(RuntimeError, "simulated ELOOP"):
+            run_cmd._run_process_streaming(
+                ["sh", "-c", script], None, dict(os.environ), self.tmp.name,
+                timeout_s=5.0, on_poll=boom,
+            )
+        with open(pid_file, encoding="utf-8") as handle:
+            pid = int(handle.read().strip())
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"child pid {pid} survived on_poll exception")
+
+        bg_pid_file = os.path.join(self.tmp.name, "bg.pid")
+        bg_script = f"sleep 30 & echo $! > {bg_pid_file!r}; exit 0"
+        code, _out, _err, _to, _sp = run_cmd._run_process_streaming(
+            ["sh", "-c", bg_script], None, dict(os.environ), self.tmp.name,
+            timeout_s=5.0,
+        )
+        self.assertEqual(code, 0)
+        with open(bg_pid_file, encoding="utf-8") as handle:
+            bg_pid = int(handle.read().strip())
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(bg_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"background pid {bg_pid} survived normal exit")
+
+    def test_streaming_poll_keep_resets_quiet_timer(self):
+        polls = []
+
+        def on_poll(_lp, _bw, elapsed):
+            polls.append(elapsed)
+            if len(polls) == 1:
+                time.sleep(0.25)
+                return run_cmd.POLL_KEEP
+            return False
+
+        code, _out, _err, timed_out, _sp = run_cmd._run_process_streaming(
+            [sys.executable, "-c", "import time; time.sleep(0.55)"],
+            None, dict(os.environ), self.tmp.name,
+            timeout_s=0.3, hard_timeout_s=5.0, on_poll=on_poll,
+        )
+        self.assertEqual(code, 0)
+        self.assertFalse(timed_out)
+        self.assertGreaterEqual(len(polls), 1)
+
+    def test_invoke_oneshot_record_blocks_false_and_true(self):
+        auth_json = json.dumps({
+            "type": "result",
+            "is_error": True,
+            "result": "401 unauthorized: invalid api key",
+        })
+        cfg = {
+            **_sample_cfg(),
+            "seats": {
+                "claude-sigint": {
+                    "kind": "claude",
+                    "launcher": [sys.executable, "-c", f"import sys; print({auth_json!r}); sys.exit(1)"],
+                },
+            },
+        }
+        with mock.patch("thebees.run_cmd.blocks.record") as rec_mock:
+            res = run_cmd.invoke_oneshot("hi", "worker", self.tmp.name, harness="claude-sigint", cfg=cfg, record_blocks=False)
+        self.assertEqual(res.block_kind, "auth")
+        self.assertEqual(res.seat_name, "claude-sigint")
+        self.assertEqual(res.harness, "claude")
+        rec_mock.assert_not_called()
+
+        with mock.patch("thebees.run_cmd.blocks.record") as rec_mock:
+            res = run_cmd.invoke_oneshot("hi", "worker", self.tmp.name, harness="claude-sigint", cfg=cfg, record_blocks=True)
+        self.assertEqual(res.block_kind, "auth")
+        rec_mock.assert_called_once()
+
+    def test_stream_log_excl_nofollow_byte_cap_and_on_poll_kill(self):
+        import errno
+        import stat
+
+        script = "import sys; sys.stdout.write('A' * 500); sys.stdout.flush()"
+        cfg = _sample_cfg([sys.executable, "-c", script])
+        log_path = os.path.join(self.tmp.name, "stream.log")
+        res = run_cmd.invoke_oneshot(
+            "go", "worker", self.tmp.name, harness="cmd", cfg=cfg,
+            stream_log_path=log_path, max_log_bytes=120, timeout_s=5.0,
+        )
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(stat.S_IMODE(os.lstat(log_path).st_mode), 0o600)
+        self.assertEqual(os.path.getsize(log_path), 120)
+        self.assertEqual(res.stdout, "A" * 120)
+        self.assertIn("truncated at 120 bytes", res.stderr)
+
+        # Existing file rejected (O_EXCL).
+        with self.assertRaises(FileExistsError):
+            run_cmd.invoke_oneshot(
+                "go", "worker", self.tmp.name, harness="cmd", cfg=cfg,
+                stream_log_path=log_path, timeout_s=5.0,
+            )
+
+        # Symlink target rejected (O_NOFOLLOW).
+        sym_log = os.path.join(self.tmp.name, "sym.log")
+        os.symlink(os.path.join(self.tmp.name, "nope.log"), sym_log)
+        with self.assertRaises(OSError) as ctx:
+            run_cmd.invoke_oneshot(
+                "go", "worker", self.tmp.name, harness="cmd", cfg=cfg,
+                stream_log_path=sym_log, timeout_s=5.0,
+            )
+        self.assertIn(ctx.exception.errno, (errno.EEXIST, errno.ELOOP))
+
+        # on_poll stops a long-running process early and cleans up process group.
+        long_script = "import sys, time; print('tick', flush=True); time.sleep(10)"
+        cfg_long = _sample_cfg([sys.executable, "-c", long_script])
+        poll_log = os.path.join(self.tmp.name, "poll.log")
+        polls = []
+
+        def on_poll(path, nbytes, elapsed):
+            polls.append((path, nbytes, elapsed))
+            return nbytes > 0
+
+        res_poll = run_cmd.invoke_oneshot(
+            "go", "worker", self.tmp.name, harness="cmd", cfg=cfg_long,
+            stream_log_path=poll_log, on_poll=on_poll, timeout_s=10.0,
+        )
+        self.assertTrue(res_poll.stopped_by_poll)
+        self.assertFalse(res_poll.timed_out)
+        self.assertTrue(polls)
+        self.assertEqual(polls[0][0], poll_log)
+        self.assertGreater(polls[0][1], 0)
+        self.assertLess(res_poll.duration_s, 3.0)
+
+    def test_extend_timeout_fn_pauses_until_hard_timeout(self):
+        import time as _time
+
+        script = "import time; time.sleep(0.75); print('done')"
+        cfg = _sample_cfg([sys.executable, "-c", script])
+        started = _time.monotonic()
+
+        def extend_for_wait():
+            return (_time.monotonic() - started) < 0.65
+
+        res = run_cmd.invoke_oneshot(
+            "go", "worker", self.tmp.name, harness="cmd", cfg=cfg,
+            timeout_s=0.35, hard_timeout_s=3.0, extend_timeout_fn=extend_for_wait,
+        )
+        self.assertEqual(res.exit_code, 0)
+        self.assertFalse(res.timed_out)
+        self.assertIn("done", res.stdout)
+
+        # hard_timeout_s still terminates even when extend_timeout_fn always returns True.
+        cfg_forever = _sample_cfg([sys.executable, "-c", "import time; time.sleep(10)"])
+        res_hard = run_cmd.invoke_oneshot(
+            "go", "worker", self.tmp.name, harness="cmd", cfg=cfg_forever,
+            timeout_s=0.2, hard_timeout_s=0.55, extend_timeout_fn=lambda: True,
+        )
+        self.assertEqual(res_hard.exit_code, 124)
+        self.assertTrue(res_hard.timed_out)
+        self.assertIn("hard timed out", res_hard.stderr)
+        self.assertLess(res_hard.duration_s, 3.0)
 
 
 if __name__ == "__main__":

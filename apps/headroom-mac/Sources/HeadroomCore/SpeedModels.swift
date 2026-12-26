@@ -229,25 +229,98 @@ public struct SpeedSnapshot: Equatable, Sendable {
         models.map(\.displayRate).max() ?? 0
     }
 
-    /// Picks the most-used models (by step count) so low-sample outliers do not crowd out
-    /// daily drivers in the compact inline view, then orders them fastest-first for a clean waterfall.
+    private static let topModelHalfLifeDays = 2.0
+    private static let topModelMinSteps = 50
+    private static let newModelMaxFirstAgeDays = 2
+    private static let newModelMaxLastAgeDays = 1
+
+    private struct ModelUsageStats {
+        let score: Double
+        let firstAgeDays: Int?
+        let lastAgeDays: Int?
+
+        var isNewlyActive: Bool {
+            guard let first = firstAgeDays, let last = lastAgeDays else { return false }
+            return first <= SpeedSnapshot.newModelMaxFirstAgeDays && last <= SpeedSnapshot.newModelMaxLastAgeDays
+        }
+    }
+
+    /// Picks the most active recent daily drivers by exponentially decayed daily pace
+    /// (half-life 2d, normalized over each model's span since first seen in the window),
+    /// guarantees one slot (when `limit >= 2`) for the top newly appeared model
+    /// (`firstAge <= 2d`, `lastAge <= 1d`, `>= 50` steps) so brand-new models show up on
+    /// day 1, and orders the selected set fastest-first.
     public func topModels(limit: Int = 6) -> [ModelSpeedSummary] {
         guard limit > 0 else { return [] }
-        let byUsage = models.sorted { a, b in
-            if a.overall.steps != b.overall.steps {
-                return a.overall.steps > b.overall.steps
-            }
-            if a.displayRate != b.displayRate {
-                return a.displayRate > b.displayRate
-            }
+        let statsByID = usageStats()
+        let ranked = models.sorted { a, b in
+            let aQualified = a.overall.steps >= Self.topModelMinSteps
+            let bQualified = b.overall.steps >= Self.topModelMinSteps
+            if aQualified != bQualified { return aQualified }
+            let sa = statsByID[a.id]?.score ?? 0
+            let sb = statsByID[b.id]?.score ?? 0
+            if sa != sb { return sa > sb }
+            if a.overall.steps != b.overall.steps { return a.overall.steps > b.overall.steps }
+            if a.displayRate != b.displayRate { return a.displayRate > b.displayRate }
             return a.id < b.id
         }
-        return Array(byUsage.prefix(limit)).sorted { a, b in
-            if a.displayRate != b.displayRate {
-                return a.displayRate > b.displayRate
-            }
+        var picked = Array(ranked.prefix(limit))
+        if limit >= 2,
+           picked.count == limit,
+           !picked.contains(where: { $0.overall.steps >= Self.topModelMinSteps && statsByID[$0.id]?.isNewlyActive == true }),
+           let newest = ranked.first(where: { $0.overall.steps >= Self.topModelMinSteps && statsByID[$0.id]?.isNewlyActive == true }) {
+            picked[picked.count - 1] = newest
+        }
+        return picked.sorted { a, b in
+            if a.displayRate != b.displayRate { return a.displayRate > b.displayRate }
             return a.overall.steps > b.overall.steps
         }
+    }
+
+    private func usageStats() -> [String: ModelUsageStats] {
+        let fmt = Self.makeISODayFormatter()
+        let cal = Self.utcCalendar
+        var parsedDays: [String: Date] = [:]
+        for model in models {
+            for row in model.daily where parsedDays[row.day] == nil {
+                if let date = fmt.date(from: row.day) {
+                    parsedDays[row.day] = date
+                }
+            }
+        }
+        guard let anchor = parsedDays.values.max() else {
+            return Dictionary(
+                models.map { ($0.id, ModelUsageStats(score: Double($0.overall.steps), firstAgeDays: nil, lastAgeDays: nil)) },
+                uniquingKeysWith: { a, b in a.score >= b.score ? a : b }
+            )
+        }
+
+        let decay = pow(0.5, 1.0 / Self.topModelHalfLifeDays)
+        var stats: [String: ModelUsageStats] = [:]
+        stats.reserveCapacity(models.count)
+        for model in models {
+            var weightedSteps = 0.0
+            var firstAge: Int?
+            var lastAge: Int?
+            for row in model.daily {
+                guard let date = parsedDays[row.day],
+                      let diff = cal.dateComponents([.day], from: date, to: anchor).day else {
+                    continue
+                }
+                let age = max(0, diff)
+                weightedSteps += Double(max(0, row.metrics.steps)) * pow(decay, Double(age))
+                firstAge = firstAge.map { max($0, age) } ?? age
+                lastAge = lastAge.map { min($0, age) } ?? age
+            }
+            if let firstAge {
+                let weightedSpan = (1.0 - pow(decay, Double(firstAge + 1))) / (1.0 - decay)
+                let score = weightedSpan > 0 ? weightedSteps / weightedSpan : 0
+                stats[model.id] = ModelUsageStats(score: score, firstAgeDays: firstAge, lastAgeDays: lastAge)
+            } else {
+                stats[model.id] = ModelUsageStats(score: 0, firstAgeDays: nil, lastAgeDays: nil)
+            }
+        }
+        return stats
     }
 
     public func sortedModels(by order: SpeedSortOrder) -> [ModelSpeedSummary] {
@@ -285,13 +358,8 @@ public struct SpeedSnapshot: Equatable, Sendable {
         let uniqueDays = Set(models.flatMap { $0.daily.map(\.day) }).sorted()
         guard let firstDay = uniqueDays.first, let lastDay = uniqueDays.last else { return [] }
 
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.timeZone = TimeZone(secondsFromGMT: 0)
-        fmt.dateFormat = "yyyy-MM-dd"
-
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let fmt = Self.makeISODayFormatter()
+        let cal = Self.utcCalendar
 
         if let start = fmt.date(from: firstDay), let end = fmt.date(from: lastDay),
            let diff = cal.dateComponents([.day], from: start, to: end).day, diff >= 0 {
@@ -303,6 +371,20 @@ public struct SpeedSnapshot: Equatable, Sendable {
             }
         }
         return Array(uniqueDays.suffix(maxSlots))
+    }
+
+    private static var utcCalendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        return cal
+    }
+
+    private static func makeISODayFormatter() -> DateFormatter {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt
     }
 
     private struct ModelSortKey: Comparable {

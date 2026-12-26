@@ -29,16 +29,16 @@ that lets any one detected harness fill the `worker`, `deep`, `verifier` and `ve
 | Role | Band | Models, by index |
 |---|---|---|
 | `simple` | 24 to 40 | `claude-haiku-5-5` 30 (claude, medium), `gpt-*-terra` 38 (codex, medium) |
-| `worker` | 41 to 55 | `gemini-helium-high` 51 (agy, read only), `claude-sonnet-5-5` 52 (claude, high), `gpt-*-sol` 55 (codex, medium) |
-| `deep` | 56 to 62 | `claude-opus-5-5` 56 (claude, medium), `gemini-4-neon-high` 58 (agy, read only), `gpt-*-astra` 61 (codex, medium) |
+| `worker` | 41 to 55 | `gemini-helium-high` 51 (agy, read only), `claude-sonnet-5-6` 54 (claude, medium), `gpt-*-sol` 55 (codex, medium) |
+| `deep` | 56 to 62 | `gemini-4-neon-high` 58 (agy, read only), `claude-opus-5-6` 60 (claude, medium), `gpt-*-astra` 61 (codex, medium) |
 | `verifier` | 56 to 62, read only allowed | the `deep` models |
-| `verifier-lite` | 48 to 55, read only allowed | `gemini-helium-high` 51 (agy, read only), `claude-sonnet-5-5` 52, `gpt-*-sol` 55 |
+| `verifier-lite` | 48 to 55, read only allowed | `gemini-helium-high` 51 (agy, read only), `claude-sonnet-5-6` 54, `gpt-*-sol` 55 |
 
 Use `verifier-lite` for routine PR verification and `verifier` for money, security, concurrency or a disputed finding. A
 Claude-only, Codex-only, or agy-only install fills `verifier-lite` with Sonnet, Sol, or `gemini-helium-high` (51), while
 `gemini-4-neon-high` sits at 58 in `deep` and `verifier`.
 
-The `index` values are placeholders that fit the bands. Replace them with the ratings you trust. Opus sits at the floor of the
+The `index` values are placeholders that fit the bands. Replace them with the ratings you trust. Opus sits in the
 `deep` and `verifier` bands so a Claude-only install can fill them. Name every role you spawn, and every role in `local.roles`,
 under `roles:`. A role with no band cannot pick a seat.
 
@@ -491,8 +491,9 @@ inside it, so keep it from calling the cloud. A cloud seat's `launcher` is uncha
 |---|---|
 | `pool` | Seats that share one machine name the same pool. Defaults to the seat name |
 | `capacity` | Live workers the pool allows across all rooms. Default `1`. Seats in one pool must agree |
-| `probe` | An http or https URL. A 2xx answer within `probe_timeout` seconds (default `2`) means up. Without one the seat counts as up |
-| `probe_timeout` | Optional finite number of seconds above `0` and at most `30` before `probe` times out (default `2`; useful over Tailscale or slower links, bounded well below spawn lock TTL). Local seats only |
+| `probe` | An http or https URL. A 2xx answer within `probe_timeout` seconds (default `2`) means up. Redirects are not followed. If its path ends in `/stats.json` or `/router.json`, live `mlx-router` load and queue stats are read from the same response. Without one the seat counts as up |
+| `stats_url` | Optional http or https URL for an `mlx-router` `/stats.json` or `/router.json` endpoint (local seats only, same `probe_timeout` deadline, no redirects). When idle, the seat keeps its full score; inflight requests, admission waiters, degraded groups, or active holds/drains lower or exclude the score so traffic spills to cloud seats. If only `stats_url` fails or exceeds 1 MB, the seat keeps its slot score with a note |
+| `probe_timeout` | Optional finite number of seconds above `0` and at most `30` before `probe` and `stats_url` time out (default `2`; useful over Tailscale or slower links, bounded well below spawn lock TTL). Local seats only |
 
 A local seat scores `100 * free / capacity`. A seat that is full or whose probe fails is excluded. `thebees` computes this
 itself, so a `picker` does not need to know local seats, and `spread_penalty` does not apply to them. Presence counts:

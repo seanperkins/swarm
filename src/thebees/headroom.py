@@ -741,11 +741,11 @@ def _agy_quota_reading(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True,
                 return old_text, old_age, f"live refresh failed recently; remembered for {AGY_FAIL_SECS}s", "failed", old_ts
             return "", 0, "", "failed", None
 
-        def _should_fallback_to_quota(rc, out):
+        def _should_fallback_to_quota(rc, out, err=""):
             if rc == 0:
                 return True
-            low = out.lower()
-            return any(tok in low for tok in ("unknown command", "usage", "/usage", "output-format", "flag provided"))
+            low = f"{out}\n{err}".lower()
+            return any(tok in low for tok in ("unknown command", "unexpected argument", "unknown flag", "usage", "output-format", "flag provided"))
 
         def fetch(fallback_text, fallback_age, fallback_ts):
             if cancel is not None and cancel.is_set():
@@ -768,11 +768,16 @@ def _agy_quota_reading(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True,
                     if fallback_text:
                         return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed", fallback_ts
                     return "", 0, "", "failed", None
+                stderr_text = ""
                 try:
                     with tempfile.TemporaryDirectory() as folder:
-                        returncode, stdout, overflow = usage_live.run_bounded_stdout(
-                            [*command, *args], rem, max_bytes=usage_live.MAX_LIVE_STDOUT, cancel=cancel, cwd=folder,
-                        )
+                        err_path = os.path.join(folder, "stderr.log")
+                        with open(err_path, "wb") as err_file:
+                            returncode, stdout, overflow = usage_live.run_bounded_stdout(
+                                [*command, *args], rem, max_bytes=usage_live.MAX_LIVE_STDOUT, cancel=cancel, stderr=err_file, cwd=folder,
+                            )
+                        with open(err_path, "rb") as err_file:
+                            stderr_text = err_file.read(4096).decode("utf-8", errors="replace")
                 except (OSError, subprocess.TimeoutExpired):
                     if cancel is not None and cancel.is_set():
                         return fallback_text, fallback_age, "", "cancelled", fallback_ts
@@ -780,10 +785,16 @@ def _agy_quota_reading(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True,
                     if fallback_text:
                         return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed", fallback_ts
                     return "", 0, "", "failed", None
-                if args and args[0] == "-p":
+                if args[0] == "-p":
                     cid = _agy_json_conversation_id(stdout)
-                    if cid:
-                        usage_live.clean_agy_conversation(command, cid)
+                    rem_clean = deadline - time.monotonic()
+                    if cid and rem_clean > 0.25 and not (cancel is not None and cancel.is_set()):
+                        usage_live.clean_agy_conversation(
+                            command,
+                            cid,
+                            timeout=min(2.0, rem_clean),
+                            cancel=cancel,
+                        )
                 if cancel is not None and cancel.is_set():
                     return fallback_text, fallback_age, "", "cancelled", fallback_ts
                 if overflow:
@@ -792,7 +803,7 @@ def _agy_quota_reading(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True,
                     return (fallback_text, fallback_age, msg, "failed", fallback_ts) if fallback_text else ("", 0, msg, "failed", None)
                 if returncode == 0 and _is_valid_agy_quota_output(stdout):
                     break
-                if idx < len(attempts) - 1 and not _should_fallback_to_quota(returncode, stdout):
+                if idx < len(attempts) - 1 and not _should_fallback_to_quota(returncode, stdout, stderr_text):
                     break
             if returncode or not _is_valid_agy_quota_output(stdout):
                 remember_failure(failed)
@@ -1119,8 +1130,11 @@ def read_cloud(
 
 
 def read_local(row):
-    return {**summarize({}, "local", row["score"], row["reason"]),
-            "capacity": row["capacity"], "used": row["used"], "free": row["free"]}
+    out = {**summarize({}, "local", row["score"], row["reason"]),
+           "capacity": row["capacity"], "used": row["used"], "free": row["free"]}
+    if row.get("cluster") is not None:
+        out["cluster"] = row["cluster"]
+    return out
 
 
 def read_safely(cfg, name, now, **opts):
@@ -1784,6 +1798,10 @@ def print_table(seats):
     rows = [("SEAT", "KIND", "METER", "SCORE", "AGE", "SOURCE", "WINDOWS", "NOTE")]
     for name, reading in seats.items():
         detail = describe_windows(reading) or (f"{reading['used']}/{reading['capacity']} slots used" if "capacity" in reading else "")
+        cluster = reading.get("cluster")
+        if cluster:
+            live = f"inflight {cluster['inflight']}, queued {cluster['queued']}"
+            detail = f"{detail}; {live}" if detail else live
         rows.append((
             name, reading["kind"], reading["meter"] or "-", score_text(reading["score"]),
             ago(reading["age_s"]), reading.get("source") or "-", detail or "-", reading["note"] or "-",
@@ -1824,6 +1842,7 @@ def pick(cfg, role, r=None, *, room=None, track=None, needs_tools=False, lens=No
     from thebees import spawn
     now = datetime.datetime.now()
     prefer = thebees_config.prefer_for(cfg, role, lens)
+    avoid = thebees_config.avoid_for(cfg, role, lens)
     if room is not None and r is not None:
         mode = local.get_mode(r, room)
         pick_args = types.SimpleNamespace(
@@ -1840,6 +1859,7 @@ def pick(cfg, role, r=None, *, room=None, track=None, needs_tools=False, lens=No
     return thebees_config.choose(
         cfg, role, spawn.headroom(cfg, role, needs_tools=needs_tools, prefer=prefer),
         None, offered, below, needs_tools=needs_tools, prefer=prefer, prefer_only_seats=prefer_only_seats,
+        avoid=avoid,
     )
 
 

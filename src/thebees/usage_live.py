@@ -10,7 +10,6 @@ import errno
 import fcntl
 import hashlib
 import http.client
-import ipaddress
 import json
 import os
 import re
@@ -90,14 +89,14 @@ def run_bounded(argv, timeout, cancel=None, **options):
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
-def run_bounded_stdout(argv, timeout, max_bytes=MAX_LIVE_STDOUT, cancel=None, **options):
-    """Run a command with no stdin/stderr, capping stdout at `max_bytes` and killing its process group past the cap or timeout.
+def run_bounded_stdout(argv, timeout, max_bytes=MAX_LIVE_STDOUT, cancel=None, stderr=subprocess.DEVNULL, **options):
+    """Run a command with no stdin, capping stdout at `max_bytes` and killing its process group past the cap or timeout.
 
     Returns (returncode, stdout_text, overflow). Raises subprocess.TimeoutExpired or OSError."""
     if cancel is not None and cancel.is_set():
         return -signal.SIGKILL, "", False
     proc = subprocess.Popen(
-        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
         start_new_session=True, **options,
     )
     if not register_live(proc, cancel):
@@ -1027,11 +1026,14 @@ def _agy_keep_conversations(env=None):
     return str(raw).strip().lower() in ("1", "true", "yes")
 
 
+_AGY_SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,256}\Z")
+
+
 def _valid_agy_session_id(session_id):
     if not isinstance(session_id, str):
         return ""
     sid = session_id.strip()
-    if not sid or sid.startswith("-") or any(ch.isspace() or ch == "\x00" for ch in sid):
+    if not sid or sid.startswith("-") or not _AGY_SESSION_ID_RE.fullmatch(sid):
         return ""
     return sid
 
@@ -1043,31 +1045,20 @@ def _parse_loopback_address(raw):
     addr = raw.strip()
     if not addr or any(ch.isspace() or ch == "\x00" for ch in addr):
         return None
-    if "://" in addr:
-        if not addr.lower().startswith("http://"):
-            return None
-        parsed = urllib.parse.urlsplit(addr)
-    else:
-        parsed = urllib.parse.urlsplit(f"http://{addr}")
-    if parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.username or parsed.password:
-        return None
-    host = parsed.hostname
     try:
+        parsed = urllib.parse.urlsplit(addr if "://" in addr else f"http://{addr}")
         port = parsed.port
     except ValueError:
         return None
-    if not host or not port or not (1 <= port <= 65535):
+    if parsed.scheme != "http" or parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.username or parsed.password:
         return None
-    if host.lower() != "localhost":
-        try:
-            if not ipaddress.ip_address(host).is_loopback:
-                return None
-        except ValueError:
-            return None
+    host = parsed.hostname
+    if not host or not port or not thebees_config._is_loopback_host(host):
+        return None
     return host, port
 
 
-def archive_agy_conversation(session_id, *, tags=("thebees",), timeout=AGY_ARCHIVE_TIMEOUT, env=None):
+def archive_agy_conversation(session_id, *, timeout=AGY_ARCHIVE_TIMEOUT, env=None):
     """Best-effort archive an `agy` conversation via Antigravity's local `ConversationService`.
 
     Hides the conversation from Antigravity's UI/history lists while keeping its transcript on disk for
@@ -1081,14 +1072,12 @@ def archive_agy_conversation(session_id, *, tags=("thebees",), timeout=AGY_ARCHI
         return False
     source = env if env is not None else os.environ
     endpoint = _parse_loopback_address(source.get("ANTIGRAVITY_LS_ADDRESS"))
-    csrf = (source.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    raw_csrf = source.get("ANTIGRAVITY_CSRF_TOKEN")
+    csrf = raw_csrf.strip() if isinstance(raw_csrf, str) else ""
     if endpoint is None or not csrf or any(ch in csrf for ch in ("\r", "\n", "\x00")):
         return False
     host, port = endpoint
-    annotations = {"archived": True}
-    if tags:
-        annotations["tags"] = list(tags)
-    payload = json.dumps({"conversationId": sid, "annotations": annotations}).encode("utf-8")
+    payload = json.dumps({"conversationId": sid, "annotations": {"archived": True, "tags": ["thebees"]}}).encode("utf-8")
     conn = http.client.HTTPConnection(host, port, timeout=max(0.5, float(timeout)))
     try:
         conn.request(
@@ -1111,7 +1100,7 @@ def archive_agy_conversation(session_id, *, tags=("thebees",), timeout=AGY_ARCHI
             conn.close()
 
 
-def clean_agy_conversation(command, session_id, *, timeout=AGY_CLEAN_TIMEOUT, env=None):
+def clean_agy_conversation(command, session_id, *, timeout=AGY_CLEAN_TIMEOUT, cancel=None, env=None):
     """Best-effort delete a throwaway `agy` conversation so swarm/probe runs do not clutter history.
 
     Honors `THEBEES_KEEP_AGY_CONVERSATIONS=1` as a debug opt-out. Fail-soft on older `agy` binaries
@@ -1128,25 +1117,11 @@ def clean_agy_conversation(command, session_id, *, timeout=AGY_CLEAN_TIMEOUT, en
         return False
     argv = [*cmd, "conversations", "clean", "--yes", sid]
     try:
-        proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
+        rc, _out, overflow = run_bounded_stdout(
+            argv, max(0.5, float(timeout)), cancel=cancel, env=env,
         )
-    except OSError:
-        return False
-    try:
-        proc.wait(timeout=max(0.5, float(timeout)))
-        return proc.returncode == 0
-    except subprocess.TimeoutExpired:
-        kill_group(proc)
-        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-            proc.wait(timeout=2)
-        return False
-    except OSError:
+        return rc == 0 and not overflow
+    except (OSError, subprocess.TimeoutExpired, ValueError):
         return False
 
 

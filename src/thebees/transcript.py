@@ -15,6 +15,7 @@ import sys
 
 MAX_LINE_CHARS = 240
 MAX_TEXT_LINES = 6
+TEXT_PREFIX = "│ "
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
 
@@ -45,7 +46,7 @@ def _text_lines(text: str) -> list[str]:
     for raw in (text or "").splitlines():
         line = _clean_line(raw)
         if line:
-            out.append(line)
+            out.append(f"{TEXT_PREFIX}{line}")
             if len(out) >= MAX_TEXT_LINES:
                 break
     return out
@@ -159,7 +160,8 @@ def format_raw_line(kind: str, raw: str) -> list[str]:
         else:
             if isinstance(obj, dict):
                 return format_event(kind, obj)
-    return [_clean_line(stripped)]
+    cleaned = _clean_line(stripped)
+    return [f"{TEXT_PREFIX}{cleaned}"] if cleaned else []
 
 
 class TranscriptTailer:
