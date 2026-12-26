@@ -24,6 +24,7 @@ import math
 import os
 import queue
 import re
+import socket
 import ssl
 import stat
 import subprocess
@@ -300,25 +301,38 @@ class Client:
         stop_event: threading.Event | None = None,
     ) -> Iterator[dict]:
         """Yield parsed JSON message dicts from the room's SSE stream until it closes."""
+        if stop_event is not None and stop_event.is_set():
+            return
         params: dict[str, object] = {"after": after}
         if to:
             params["to"] = to
         query = urllib.parse.urlencode(params)
         with self._open_with_refresh("GET", f"{room_path(room)}/stream?{query}", timeout=self.sse_timeout) as resp:
+            if stop_event is not None and stop_event.is_set():
+                return
             ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if ctype != "text/event-stream":
                 raise QueensError(1, f"unexpected content-type from hub stream: {field(ctype or 'missing')}")
-            poll_sock = None
+            cancel_done = threading.Event()
+            cancel_lock = threading.Lock()
+            cancel_closed = False
             if stop_event is not None:
                 raw_fp = getattr(resp, "fp", None)
                 raw_obj = getattr(raw_fp, "raw", None)
                 sock = getattr(raw_obj, "_sock", None)
-                if sock is not None and hasattr(sock, "settimeout"):
-                    try:
-                        sock.settimeout(0.25)
-                        poll_sock = sock
-                    except OSError:
-                        poll_sock = None
+                if isinstance(sock, socket.socket):
+                    def _cancel_on_stop() -> None:
+                        while not cancel_done.is_set():
+                            if stop_event.wait(0.1):
+                                with cancel_lock:
+                                    if not cancel_closed:
+                                        try:
+                                            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                                        except OSError:
+                                            pass
+                                return
+
+                    threading.Thread(target=_cancel_on_stop, daemon=True).start()
             buf: list[str] = []
             buf_bytes = 0
             event_id: int | None = None
@@ -328,103 +342,106 @@ class Client:
             deadline = time.monotonic() + self.sse_timeout
             read_chunk = getattr(resp, "read1", None)
 
-            while True:
-                if stop_event is not None and stop_event.is_set():
-                    return
-                if time.monotonic() > deadline:
-                    raise TimeoutError("SSE event deadline exceeded")
-                try:
-                    chunk = read_chunk(8192) if read_chunk is not None else resp.readline(MAX_SSE_LINE_BYTES + 1)
-                except TimeoutError:
-                    if poll_sock is not None and stop_event is not None:
-                        if stop_event.is_set():
+            try:
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        return
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("SSE event deadline exceeded")
+                    try:
+                        chunk = read_chunk(8192) if read_chunk is not None else resp.readline(MAX_SSE_LINE_BYTES + 1)
+                    except (OSError, http.client.HTTPException):
+                        if stop_event is not None and stop_event.is_set():
                             return
-                        if time.monotonic() > deadline:
-                            raise TimeoutError("SSE event deadline exceeded")
-                        continue
-                    raise
-                if time.monotonic() > deadline:
-                    raise TimeoutError("SSE event deadline exceeded")
-                if not chunk:
-                    break
-                pos = 0
-                if skip_lf:
-                    skip_lf = False
-                    if chunk.startswith(b"\n"):
-                        pos = 1
-                while pos < len(chunk):
-                    idx_r = chunk.find(b"\r", pos)
-                    idx_n = chunk.find(b"\n", pos)
-                    if idx_r == -1 and idx_n == -1:
-                        pending += chunk[pos:]
-                        if len(pending) > MAX_SSE_LINE_BYTES:
-                            raise MalformedEventError("SSE line exceeds size limit", event_id=event_id)
-                        pos = len(chunk)
-                        continue
-                    if idx_r == -1:
-                        end, step = idx_n, 1
-                    elif idx_n == -1 or idx_r < idx_n:
-                        end = idx_r
-                        if idx_r + 1 < len(chunk) and chunk[idx_r + 1 : idx_r + 2] == b"\n":
-                            step = 2
-                        else:
-                            step = 1
-                            if idx_r + 1 == len(chunk):
-                                skip_lf = True
-                    else:
-                        end, step = idx_n, 1
-                    raw_line = pending + chunk[pos:end]
-                    pending = b""
-                    pos = end + step
-                    if len(raw_line) > MAX_SSE_LINE_BYTES:
-                        raise MalformedEventError("SSE line exceeds size limit", event_id=event_id)
-                    line = raw_line.decode("utf-8", errors="replace")
-                    if first_line:
-                        line = line.removeprefix("\ufeff")
-                        first_line = False
-                    if line.startswith(":"):
-                        if not buf:
-                            deadline = time.monotonic() + self.sse_timeout
-                        continue
-                    if line.startswith("data:"):
-                        val = line[5:]
-                        if val.startswith(" "):
-                            val = val[1:]
-                        buf_bytes += len(val.encode("utf-8")) + (1 if buf else 0)
-                        if buf_bytes > MAX_SSE_EVENT_BYTES:
-                            raise MalformedEventError("SSE event exceeds size limit", event_id=event_id)
-                        buf.append(val)
-                    elif line.startswith("id:"):
-                        raw_id = line[3:].strip()
-                        if raw_id and "\x00" not in raw_id:
-                            try:
-                                event_id = int(raw_id)
-                            except ValueError:
-                                pass
-                    elif not line:
-                        deadline = time.monotonic() + self.sse_timeout
-                        if not buf:
+                        raise
+                    if stop_event is not None and stop_event.is_set():
+                        return
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("SSE event deadline exceeded")
+                    if not chunk:
+                        break
+                    pos = 0
+                    if skip_lf:
+                        skip_lf = False
+                        if chunk.startswith(b"\n"):
+                            pos = 1
+                    while pos < len(chunk):
+                        idx_r = chunk.find(b"\r", pos)
+                        idx_n = chunk.find(b"\n", pos)
+                        if idx_r == -1 and idx_n == -1:
+                            pending += chunk[pos:]
+                            if len(pending) > MAX_SSE_LINE_BYTES:
+                                raise MalformedEventError("SSE line exceeds size limit", event_id=event_id)
+                            pos = len(chunk)
                             continue
-                        payload = "\n".join(buf)
-                        cur_id = event_id
-                        buf = []
-                        buf_bytes = 0
-                        event_id = None
-                        try:
-                            parsed = json.loads(payload)
-                        except json.JSONDecodeError as exc:
-                            err_msg = f"invalid JSON in SSE event: {exc}"
-                            if on_malformed is not None:
-                                on_malformed(err_msg, cur_id)
+                        if idx_r == -1:
+                            end, step = idx_n, 1
+                        elif idx_n == -1 or idx_r < idx_n:
+                            end = idx_r
+                            if idx_r + 1 < len(chunk) and chunk[idx_r + 1 : idx_r + 2] == b"\n":
+                                step = 2
+                            else:
+                                step = 1
+                                if idx_r + 1 == len(chunk):
+                                    skip_lf = True
+                        else:
+                            end, step = idx_n, 1
+                        raw_line = pending + chunk[pos:end]
+                        pending = b""
+                        pos = end + step
+                        if len(raw_line) > MAX_SSE_LINE_BYTES:
+                            raise MalformedEventError("SSE line exceeds size limit", event_id=event_id)
+                        line = raw_line.decode("utf-8", errors="replace")
+                        if first_line:
+                            line = line.removeprefix("\ufeff")
+                            first_line = False
+                        if line.startswith(":"):
+                            if not buf:
+                                deadline = time.monotonic() + self.sse_timeout
+                            continue
+                        if line.startswith("data:"):
+                            val = line[5:]
+                            if val.startswith(" "):
+                                val = val[1:]
+                            buf_bytes += len(val.encode("utf-8")) + (1 if buf else 0)
+                            if buf_bytes > MAX_SSE_EVENT_BYTES:
+                                raise MalformedEventError("SSE event exceeds size limit", event_id=event_id)
+                            buf.append(val)
+                        elif line.startswith("id:"):
+                            raw_id = line[3:].strip()
+                            if raw_id and "\x00" not in raw_id:
+                                try:
+                                    event_id = int(raw_id)
+                                except ValueError:
+                                    pass
+                        elif not line:
+                            deadline = time.monotonic() + self.sse_timeout
+                            if not buf:
                                 continue
-                            raise MalformedEventError(err_msg, event_id=cur_id) from exc
-                        if not isinstance(parsed, dict):
-                            err_msg = "invalid SSE event: expected JSON object"
-                            if on_malformed is not None:
-                                on_malformed(err_msg, cur_id)
-                                continue
-                            raise MalformedEventError(err_msg, event_id=cur_id)
-                        yield parsed
+                            payload = "\n".join(buf)
+                            cur_id = event_id
+                            buf = []
+                            buf_bytes = 0
+                            event_id = None
+                            try:
+                                parsed = json.loads(payload)
+                            except json.JSONDecodeError as exc:
+                                err_msg = f"invalid JSON in SSE event: {exc}"
+                                if on_malformed is not None:
+                                    on_malformed(err_msg, cur_id)
+                                    continue
+                                raise MalformedEventError(err_msg, event_id=cur_id) from exc
+                            if not isinstance(parsed, dict):
+                                err_msg = "invalid SSE event: expected JSON object"
+                                if on_malformed is not None:
+                                    on_malformed(err_msg, cur_id)
+                                    continue
+                                raise MalformedEventError(err_msg, event_id=cur_id)
+                            yield parsed
+            finally:
+                with cancel_lock:
+                    cancel_closed = True
+                cancel_done.set()
 
 
 def _load_queens_config() -> dict:
@@ -1057,10 +1074,8 @@ def _drain_unread_rooms(
     to: str = "",
     exclude_from: str = "",
     fail_partial: bool = True,
-    total_budget: float | None = None,
 ) -> list[dict]:
     """Fetch unread messages across `rooms`, resetting stale post-restart cursors and claiming atomically."""
-    deadline = (time.monotonic() + total_budget) if total_budget is not None else None
     reset_from: dict[str, int] = {}
     effective_after: dict[str, int] = {}
     if explicit_after is None and any(cursors.get(r, 0) > 0 for r in rooms):
@@ -1083,39 +1098,26 @@ def _drain_unread_rooms(
     cursor_updates: dict[str, int] = {}
     first_err: QueensError | None = None
     succeeded = 0
-    orig_timeout = getattr(client, "timeout", DEFAULT_TIMEOUT)
 
-    try:
-        for room in rooms:
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.02:
-                    if succeeded == 0 and first_err is None:
-                        raise QueensError(3, f"cannot reach hub {client.url}: deadline exceeded", transient=True)
-                    break
-                if hasattr(client, "timeout"):
-                    client.timeout = min(orig_timeout, remaining)
-            after = effective_after[room]
-            try:
-                msgs, max_id = _fetch_room_messages(
-                    client, room, after=after, limit=limit, to=to, exclude_from=exclude_from,
-                )
-            except QueensError as exc:
-                if first_err is None:
-                    first_err = exc
-                if exc.code == 3:
-                    # Transport/timeout failure affects the whole hub; stop instead of burning N*timeout.
-                    break
-                if not fail_partial and len(rooms) == 1:
-                    raise
-                continue
-            succeeded += 1
-            fetched_by_room[room] = msgs
-            if queen_id and (room in reset_from or max_id > cursors.get(room, 0)):
-                cursor_updates[room] = max_id
-    finally:
-        if deadline is not None and hasattr(client, "timeout"):
-            client.timeout = orig_timeout
+    for room in rooms:
+        after = effective_after[room]
+        try:
+            msgs, max_id = _fetch_room_messages(
+                client, room, after=after, limit=limit, to=to, exclude_from=exclude_from,
+            )
+        except QueensError as exc:
+            if first_err is None:
+                first_err = exc
+            if exc.code == 3:
+                # Transport/timeout failure affects the whole hub; stop instead of burning N*timeout.
+                break
+            if not fail_partial and len(rooms) == 1:
+                raise
+            continue
+        succeeded += 1
+        fetched_by_room[room] = msgs
+        if queen_id and (room in reset_from or max_id > cursors.get(room, 0)):
+            cursor_updates[room] = max_id
 
     if succeeded == 0 and first_err is not None:
         raise first_err
@@ -1539,9 +1541,6 @@ def _cmd_tail(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
     exclude_from = qid if (unread and qid) else ""
 
     if unread:
-        hook_budget = getattr(args, "timeout", None)
-        if hook_mode and hook_budget is None:
-            hook_budget = DEFAULT_HOOK_TIMEOUT
         all_messages = _drain_unread_rooms(
             client,
             paths,
@@ -1553,7 +1552,6 @@ def _cmd_tail(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
             to=to,
             exclude_from=exclude_from,
             fail_partial=True,
-            total_budget=hook_budget if hook_mode else None,
         )
     else:
         all_messages = []

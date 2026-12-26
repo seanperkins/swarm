@@ -32,6 +32,7 @@ class _MiniHub:
         self.closed = False
         self.room_errors: dict[str, int] = {}
         self.stream_once_errors: dict[str, list[int]] = {}
+        self.stream_opens: int = 0
         self.msg_delay_s: float = 0.0
         hub = self
 
@@ -137,6 +138,7 @@ class _MiniHub:
                         parsed.path.removeprefix("/v1/rooms/").removesuffix("/stream")
                     )
                     with hub.lock:
+                        hub.stream_opens += 1
                         errs = hub.stream_once_errors.get(room)
                         if errs:
                             code = errs.pop(0)
@@ -329,7 +331,6 @@ class QueensWakeupTests(unittest.TestCase):
         self.assertIn("post after restart 2", out)
         self.assertEqual(queens.load_store(self.state_path)["queens"]["alice:app"]["cursors"]["repo:org/app"], 2)
 
-        # Hub restart with watch --first when saved cursor > hub last_id.
         queens._advance_cursors([self.state_path], "alice:app", {"repo:org/app": 10})
         self.hub.reset_in_memory()
         self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:app"], body="watch after restart")
@@ -520,12 +521,28 @@ class QueensWakeupTests(unittest.TestCase):
                 conn.close()
             t_hang.join(timeout=1.0)
 
+        # Slow but healthy remote hub (200ms per room, 3 rooms) delivers all 3 without starvation.
+        rc, _, err = self._run_cli(["queens", "join", "--repo", "org/r1", "--room", "org:r2", "--room", "org:r3", "--id", "alice:slow", "--replace"])
+        self.assertEqual(rc, 0, err)
+        self.hub.add_message("repo:org/r1", sender="bob:r1", to=["alice:slow"], body="msg-r1")
+        self.hub.add_message("org:r2", sender="bob:r2", to=["alice:slow"], body="msg-r2")
+        self.hub.add_message("org:r3", sender="bob:r3", to=["alice:slow"], body="msg-r3")
+        self.hub.msg_delay_s = 0.20
+        try:
+            rc, out, err = self._run_cli(["queens", "tail", "--hook", "agy", "--id", "alice:slow", "--timeout", "0.6"])
+        finally:
+            self.hub.msg_delay_s = 0.0
+        self.assertEqual(rc, 0, err)
+        for expected in ("msg-r1", "msg-r2", "msg-r3"):
+            self.assertIn(expected, out)
+
     def test_watch_first_multi_room_and_broken_pipe_preserves_cursor(self) -> None:
         rc, _, err = self._run_cli(["queens", "join", "--repo", "org/app", "--room", "shared:ops", "--id", "alice:app"])
         self.assertEqual(rc, 0, err)
+        self.hub.stream_opens = 0
 
         def post_later() -> None:
-            time.sleep(0.12)
+            time.sleep(1.15)
             # Self broadcast should be ignored without terminating --first.
             self.hub.add_message("repo:org/app", sender="alice:app", body="self echo")
             time.sleep(0.08)
@@ -536,6 +553,8 @@ class QueensWakeupTests(unittest.TestCase):
         rc, out, err = self._run_cli(["queens", "watch", "--first", "--json"])
         t.join(timeout=3.0)
         self.assertEqual(rc, 0, err)
+        self.assertEqual(self.hub.stream_opens, 2)
+        self.assertNotIn("reconnecting", err)
         lines = [ln for ln in out.splitlines() if ln.strip()]
         self.assertEqual(len(lines), 1)
         msg = json.loads(lines[0])
@@ -651,7 +670,7 @@ class QueensWakeupTests(unittest.TestCase):
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": {"name": "queens_join", "arguments": {"repos": ["org/app"], "summary": "testing mcp"}},
+                "params": {"name": "queens_join", "arguments": {"repos": ["org/app"], "rooms": ["shared:ops"], "summary": "testing mcp"}},
             })
             self.hub.add_message("repo:org/app", sender="alice:mcp", body="self echo must not push")
             self.hub.add_message("repo:org/app", sender="bob:app", to=["alice:mcp"], body="pushed after 429")
@@ -669,18 +688,18 @@ class QueensWakeupTests(unittest.TestCase):
             self.assertIn("pushed after 429", pushed[0]["params"]["content"])
             self.assertEqual(pushed[0]["params"]["meta"]["from"], "bob:app")
 
-            # Cursor was persisted after push so CLI tail --unread sees nothing left.
             rc, out, _ = self._run_cli(["queens", "tail", "--unread", "--id", "alice:mcp"])
             self.assertEqual((rc, out), (store.RC_NONE, ""))
 
-            # Watcher threads exit cleanly on queens_leave (zero leaked SSE connections).
             old_threads = list(srv._stream_threads)
-            self.assertTrue(len(old_threads) >= 1)
+            self.assertEqual(len(old_threads), 2)
+            t_leave = time.monotonic()
             srv.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "queens_leave", "arguments": {}}})
-            deadline = time.monotonic() + 2.0
+            deadline = time.monotonic() + 1.0
             while any(t.is_alive() for t in old_threads) and time.monotonic() < deadline:
-                time.sleep(0.05)
+                time.sleep(0.02)
             self.assertFalse(any(t.is_alive() for t in old_threads))
+            self.assertLess(time.monotonic() - t_leave, 1.0)
         finally:
             srv.close()
 
@@ -770,6 +789,65 @@ class QueensWakeupTests(unittest.TestCase):
 
             second = setup.install_queens_hooks(["claude", "agy", "omp"], force=False)
             self.assertEqual({r["harness"]: r["status"] for r in second}, {"claude": "already installed", "agy": "already installed", "omp": "already linked"})
+
+    def test_events_single_packet_buffered_header_and_stop_event(self) -> None:
+        import socket
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        server_release = threading.Event()
+
+        def serve_once() -> None:
+            conn, _ = srv.accept()
+            try:
+                conn.recv(4096)
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"\r\n"
+                    b"id: 1\ndata: {\"id\":1,\"body\":\"coalesced\"}\n\n"
+                )
+                server_release.wait(5.0)
+            finally:
+                conn.close()
+                srv.close()
+
+        t_srv = threading.Thread(target=serve_once, daemon=True)
+        t_srv.start()
+        stop_ev = threading.Event()
+        received: list[dict] = []
+        done_ev = threading.Event()
+
+        def consume() -> None:
+            client = queens.Client(f"http://127.0.0.1:{port}", sse_timeout=10.0)
+            try:
+                for ev in client.events("repo:org/app", after=0, stop_event=stop_ev):
+                    received.append(ev)
+            finally:
+                done_ev.set()
+
+        t_cli = threading.Thread(target=consume, daemon=True)
+        t_cli.start()
+        try:
+            deadline = time.monotonic() + 1.0
+            while not received and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0]["body"], "coalesced")
+            time.sleep(0.35)
+            self.assertTrue(t_cli.is_alive())
+            t_stop = time.monotonic()
+            stop_ev.set()
+            self.assertTrue(done_ev.wait(1.0))
+            self.assertLess(time.monotonic() - t_stop, 0.5)
+        finally:
+            stop_ev.set()
+            server_release.set()
+            t_cli.join(timeout=1.0)
+            t_srv.join(timeout=1.0)
 
 
 if __name__ == "__main__":
