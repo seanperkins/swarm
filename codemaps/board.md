@@ -1,6 +1,6 @@
 # Board: Textual TUI & Hive Roster
 
-> Generated: 2026-12-22 | Base commit: e23ddfb | Token-lean codemap
+> Generated: 2026-12-26 | Base commit: 5f54f5e | Token-lean codemap
 
 Sources: `src/thebees/board.py`, `src/thebees/hive.py`, `src/thebees/personality.py`, `src/thebees/pixels.py`, `src/thebees/settings.py`.
 

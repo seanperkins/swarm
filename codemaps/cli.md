@@ -1,6 +1,6 @@
 # CLI: thebees command
 
-> Generated: 2026-12-22 | Base commit: e23ddfb | Token-lean codemap
+> Generated: 2026-12-26 | Base commit: 5f54f5e | Token-lean codemap
 
 Entry: `thebees = thebees.cli:main` (`pyproject.toml`), `python -m thebees` (`src/thebees/__main__.py`).
 
@@ -44,5 +44,6 @@ Handled in `cli.py::main` before Redis connect: `climb` (dispatched before `buil
 - `restart`: `4` inside macOS sandbox, `3` Redis unreachable, `1` non-`waiting` (without `--force`), wrong/stale PID, SIGTERM exit timeout, or unconfirmed respawn.
 - `send`: caps `--body-file` at `cli.py::MAX_BODY_BYTES` (1 MiB), rejects symlinks escaping cwd and reserved worker kinds (`done`, `verdict` rules).
 - `selfupdate`: `detect_install` resolves mode; `run` fast-forwards and rebuilds.
-- `init`: `setup.run_init` writes config, links skills or installs Codex rules.
+- `init`: `setup.run_init` writes config, links skills, installs Codex rules, or wires `--queens-hooks` (`setup.install_queens_hooks`: Claude Code, Antigravity, OMP).
+- `queens`: `join` persists `rooms`/`cursors` in `queens.json`; `tail --unread`/`--hook` atomically drains unread peer posts (exit `10` empty, fail-open in hooks); `watch --unread`/`--first`/`--notify` streams multi-room SSE; `mcp` serves stdio JSON-RPC + opt-in `claude/channel` live push.
 - Alias: legacy config only. Installed only by `init` and a successful `selfupdate` (in process, after the rebuild); `--check` skips it. Marked shims repair atomically and target the running CLI.

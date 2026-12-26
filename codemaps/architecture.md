@@ -1,6 +1,6 @@
 # Architecture: thebees
 
-> Generated: 2026-12-22 | Base commit: e23ddfb | Token-lean codemap
+> Generated: 2026-12-26 | Base commit: 5f54f5e | Token-lean codemap
 
 Redis Streams, verifier panels, and Textual UI (`Python >=3.10`; CLI entry `src/thebees/cli.py::main`).
 
@@ -38,11 +38,11 @@ Redis Streams, verifier panels, and Textual UI (`Python >=3.10`; CLI entry `src/
 
 | File | Size | Read when... |
 |---|---|---|
-| `codemaps/cli.md` | 48 lines / 5.9 KB | CLI verbs, flags, worker scope, `init`, `selfupdate`, `climb`, `queens` |
-| `codemaps/store.md` | 39 lines / 4.7 KB | Redis keys, streams, cursors, verdicts, room lifecycle |
-| `codemaps/worker.md` | 45 lines / 4.7 KB | Worker loops, launcher, failover, transcripts, session sync |
-| `codemaps/routing.md` | 42 lines / 6.7 KB | Spawn, seats, headroom, vendors, lenses, panels |
-| `codemaps/board.md` | 39 lines / 4.0 KB | TUI screens, picker, preview, hive |
+| `codemaps/cli.md` | 49 lines / 6.3 KB | CLI verbs, flags, worker scope, `init`, `selfupdate`, `climb`, `queens` |
+| `codemaps/store.md` | 39 lines / 5.0 KB | Redis keys, streams, cursors, verdicts, room lifecycle |
+| `codemaps/worker.md` | 45 lines / 4.8 KB | Worker loops, launcher, failover, transcripts, session sync |
+| `codemaps/routing.md` | 42 lines / 7.0 KB | Spawn, seats, headroom, vendors, lenses, panels |
+| `codemaps/board.md` | 39 lines / 4.4 KB | TUI screens, picker, preview, hive |
 
 ## System Flow
 
